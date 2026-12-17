@@ -32,6 +32,8 @@ endforeach()
 find_package(Threads REQUIRED)
 
 add_executable(remote_control src/remote_control.cpp)
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+configure_file(remote_control.conf "${CMAKE_BINARY_DIR}/bin/remote_control.conf" COPYONLY)
 target_include_directories(remote_control PRIVATE
     "${UNITREE_SDK_DIR}/include"
     "${UNITREE_SDK_DIR}/thirdparty/include"

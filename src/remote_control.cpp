@@ -19,6 +19,8 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <termios.h>
+#include <poll.h>
 #include <vector>
 
 #include <unitree/dds_wrapper/common/unitree_joystick.hpp>
@@ -106,13 +108,8 @@ struct RgbColor
 };
 
 std::atomic<bool> g_running{true};
-std::atomic<bool> g_combo_was_pressed{false};
-std::atomic<uint32_t> g_pending_led_toggles{0};
 std::atomic<bool> g_announcement_requested{false};
 std::atomic<bool> g_announcement_stop_requested{false};
-std::atomic<bool> g_f1x_announcement_requested{false};
-std::atomic<bool> g_f1x_announcement_stop_requested{false};
-std::atomic<bool> g_f1x_announcement_active{false};
 
 struct WorkerThreads
 {
@@ -121,6 +118,7 @@ struct WorkerThreads
     std::thread arm;
     std::thread mode;
 
+    // 析构时广播停止标志并等待所有工作线程退出，保证引用状态仍然有效。
     ~WorkerThreads()
     {
         g_running.store(false);
@@ -134,92 +132,135 @@ struct WorkerThreads
 constexpr uint16_t kF1Mask = 1u << 6;
 constexpr uint16_t kStartMask = 1u << 2;
 constexpr uint16_t kBMask = 1u << 9;
-constexpr uint16_t kXMask = 1u << 10;
-constexpr uint16_t kYMask = 1u << 11;
 constexpr auto kMinimumLedCallInterval = std::chrono::milliseconds(250);
 constexpr char kAnnouncementApp[] = "annual_meeting_intro";
-constexpr char kF1XAnnouncementApp[] = "annual_meeting_intro_f1x";
-constexpr char kAnnouncementRelativePath[] = "../../voice/京能数产_年会机器人介绍.wav";
 constexpr size_t kAudioChunkSize = 96000;
 constexpr auto kAudioChunkSendInterval = std::chrono::seconds(1);
 constexpr auto kLedColorDuration = std::chrono::milliseconds(500);
 
+enum class InputMode { Gamepad, Keyboard };
+
+struct AppConfig
+{
+    std::string network_interface = "eth0";
+    int audio_volume = 40;
+    InputMode input_mode = InputMode::Gamepad;
+    std::filesystem::path audio_path = "voice/京能数产_年会机器人介绍.wav";
+    std::filesystem::path trajectory_path = "trajectories/right_hand_wave_v4.csv";
+};
+
+// 每次调用最多等待 100 ms 并返回一个按键；非终端输入返回空值。
+char read_keyboard_key()
+{
+#if defined(__unix__) || defined(__APPLE__)
+    if (!isatty(STDIN_FILENO)) return '\0';
+    termios original{};
+    if (tcgetattr(STDIN_FILENO, &original) != 0) return '\0';
+    termios raw = original;
+    raw.c_lflag &= static_cast<tcflag_t>(~(ICANON | ECHO));
+    tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+    pollfd input{STDIN_FILENO, POLLIN, 0};
+    const int ready = poll(&input, 1, 100);
+    char key = '\0';
+    if (ready > 0 && (input.revents & POLLIN) != 0) std::cin.get(key);
+    tcsetattr(STDIN_FILENO, TCSANOW, &original);
+    return key;
+#else
+    return '\0';
+#endif
+}
+
+// 收到终止信号时设置运行标志，工作线程会据此退出。
 void handle_signal(int)
 {
     g_running.store(false);
 }
 
-std::string get_announcement_path(const char* executable_path)
+// 加载 key=value 配置。相对资源路径以配置文件目录为基准，缺省文件位置为可执行文件旁。
+// 输入 config_path 可指定配置文件，返回成功解析且通过基本校验的配置。
+AppConfig load_config(const std::filesystem::path& config_path)
 {
-    char resolved_path[PATH_MAX];
-    if (realpath(executable_path, resolved_path) == nullptr)
+    AppConfig config;
+    std::ifstream input(config_path);
+    if (!input)
     {
-        return std::string(executable_path) + "/" + kAnnouncementRelativePath;
+        throw std::runtime_error("Cannot open config: " + config_path.string());
     }
-    const std::string executable(resolved_path);
-    const std::size_t directory_end = executable.find_last_of('/');
-    const std::string executable_directory = directory_end == std::string::npos
-        ? "."
-        : executable.substr(0, directory_end);
-    return executable_directory + "/" + kAnnouncementRelativePath;
-}
-
-bool parse_rgb_component(const char* text, uint8_t& component)
-{
-    try
+    std::string line;
+    std::size_t line_number = 0;
+    while (std::getline(input, line))
     {
-        std::size_t parsed_chars = 0;
-        const int value = std::stoi(text, &parsed_chars);
-        if (parsed_chars != std::string(text).size() || value < 0 || value > 255)
+        ++line_number;
+        const auto comment = line.find('#');
+        if (comment != std::string::npos) line.erase(comment);
+        const auto first = line.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) continue;
+        const auto equals = line.find('=', first);
+        if (equals == std::string::npos)
+            throw std::runtime_error("Expected key=value in config line " + std::to_string(line_number));
+        const auto key_end = line.find_last_not_of(" \t", equals - 1);
+        const auto value_start = line.find_first_not_of(" \t", equals + 1);
+        const std::string key = line.substr(first, key_end - first + 1);
+        const std::string value = value_start == std::string::npos ? "" :
+            line.substr(value_start, line.find_last_not_of(" \t\r\n") - value_start + 1);
+        if (key == "network_interface") config.network_interface = value;
+        else if (key == "audio_volume")
         {
-            return false;
+            std::size_t consumed = 0;
+            try { config.audio_volume = std::stoi(value, &consumed); }
+            catch (const std::exception&) { throw std::runtime_error("Invalid audio_volume in config"); }
+            if (consumed != value.size() || config.audio_volume < 0 || config.audio_volume > 100)
+                throw std::runtime_error("audio_volume must be an integer from 0 to 100");
         }
-        component = static_cast<uint8_t>(value);
-        return true;
+        else if (key == "input_mode")
+        {
+            if (value == "gamepad") config.input_mode = InputMode::Gamepad;
+            else if (value == "keyboard") config.input_mode = InputMode::Keyboard;
+            else throw std::runtime_error("input_mode must be gamepad or keyboard");
+        }
+        else if (key == "audio_path") config.audio_path = value;
+        else if (key == "trajectory_path") config.trajectory_path = value;
+        else throw std::runtime_error("Unknown config key: " + key);
     }
-    catch (const std::exception&)
-    {
-        return false;
-    }
+    if (config.network_interface.empty() || config.audio_path.empty() || config.trajectory_path.empty())
+        throw std::runtime_error("network_interface, audio_path and trajectory_path must not be empty");
+    const auto base = std::filesystem::absolute(config_path).parent_path();
+    const auto resolve_resource = [&base](const std::filesystem::path& resource) {
+        if (resource.is_absolute()) return resource;
+        for (auto directory = base; !directory.empty(); directory = directory.parent_path())
+        {
+            const auto candidate = directory / resource;
+            if (std::filesystem::exists(candidate)) return candidate;
+            if (directory == directory.parent_path()) break;
+        }
+        return base / resource;
+    };
+    config.audio_path = resolve_resource(config.audio_path);
+    config.trajectory_path = resolve_resource(config.trajectory_path);
+    return config;
 }
 
-bool parse_restore_color(int argc, char** argv, RgbColor& color)
-{
-    if (argc == 2)
-    {
-        return true;
-    }
-    return argc == 5 &&
-           parse_rgb_component(argv[2], color.red) &&
-           parse_rgb_component(argv[3], color.green) &&
-           parse_rgb_component(argv[4], color.blue);
-}
-
-bool is_f1_y_pressed(uint16_t buttons)
-{
-    return (buttons & (kF1Mask | kYMask)) == (kF1Mask | kYMask);
-}
-
+// 判断遥控器位图中 F1 与 B 是否同时按下。buttons 为解码后的按键位图。
+// 输入按键位图，返回 F1 与 B 是否同时按下。
 bool is_f1_b_pressed(uint16_t buttons)
 {
     return (buttons & (kF1Mask | kBMask)) == (kF1Mask | kBMask);
 }
 
-bool is_f1_x_pressed(uint16_t buttons)
-{
-    return (buttons & (kF1Mask | kXMask)) == (kF1Mask | kXMask);
-}
-
+// 判断遥控器位图中 F1 与 START 是否同时按下。buttons 为解码后的按键位图。
+// 输入按键位图，返回 F1 与 START 是否同时按下。
 bool is_f1_start_pressed(uint16_t buttons)
 {
     return (buttons & (kF1Mask | kStartMask)) == (kF1Mask | kStartMask);
 }
 
+// 输入机器人 FSM 编号，返回手臂动作允许的模式判定。
 bool is_supported_arm_fsm(uint32_t fsm_id)
 {
     return fsm_id == 4 || fsm_id == 500 || fsm_id == 501;
 }
 
+// 输入机器型号模式编号，返回其腰部 roll/pitch 轴是否可由轨迹控制。
 bool supports_waist_roll_pitch(uint8_t machine_mode)
 {
     // Unitree G1 URDF/MJCF machine types with an unlocked three-axis waist.
@@ -237,18 +278,21 @@ bool supports_waist_roll_pitch(uint8_t machine_mode)
     }
 }
 
+// 输入模式快照与当前时刻，返回快照是否已接收且未过期。
 bool is_fsm_state_fresh(const RobotModeSnapshot& mode,
                         std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now())
 {
     return mode.received && now >= mode.updated_at && now - mode.updated_at <= kModeStateMaxAge;
 }
 
+// 输入模式快照与当前时刻，返回该模式是否允许启动手臂控制。
 bool is_arm_mode_allowed(const RobotModeSnapshot& mode,
                          std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now())
 {
     return is_fsm_state_fresh(mode, now) && is_supported_arm_fsm(mode.fsm_id);
 }
 
+// 输入 DDS 与 RPC 模式快照，返回较新且有效的数据源快照。
 RobotModeSnapshot select_robot_mode(const RobotModeSnapshot& dds_mode,
                                     const RobotModeSnapshot& rpc_mode,
                                     std::chrono::steady_clock::time_point now)
@@ -261,11 +305,13 @@ RobotModeSnapshot select_robot_mode(const RobotModeSnapshot& dds_mode,
     return dds_mode;
 }
 
+// 输入本次和上次按键状态，返回是否刚从松开变为按下。
 bool is_rising_edge(bool pressed, bool was_pressed)
 {
     return pressed && !was_pressed;
 }
 
+// 等待截止时刻或停止请求，返回等待期间程序是否仍应继续。
 bool wait_until(std::chrono::steady_clock::time_point deadline,
                 const std::atomic<bool>& stop_requested)
 {
@@ -276,6 +322,7 @@ bool wait_until(std::chrono::steady_clock::time_point deadline,
     return g_running.load() && !stop_requested.load();
 }
 
+// 输入 4 个小端字节，返回对应的无符号 32 位整数。
 uint32_t read_u32_le(const std::array<uint8_t, 4>& bytes)
 {
     return static_cast<uint32_t>(bytes[0]) |
@@ -284,6 +331,7 @@ uint32_t read_u32_le(const std::array<uint8_t, 4>& bytes)
            (static_cast<uint32_t>(bytes[3]) << 24);
 }
 
+// 输入 WAV 路径，输出 PCM 数据、采样率和声道数；格式无效或文件不可读时返回 false。
 bool load_pcm_wave(const std::string& path, std::vector<uint8_t>& pcm,
                    int32_t& sample_rate, int8_t& channels)
 {
@@ -346,10 +394,12 @@ bool load_pcm_wave(const std::string& path, std::vector<uint8_t>& pcm,
     return true;
 }
 
+// 通过 AudioClient 播放 PCM WAV，按停止标志终止，并通过互斥量更新状态文本。
+// 输入 client/path/app/trigger/volume 决定 RPC 与音源，stop_requested 控制停止请求。
 void run_announcement(unitree::robot::g1::AudioClient& client, const std::string& announcement_path,
                       const char* app_name, const char* trigger_name,
                       const std::atomic<bool>& stop_requested,
-                      std::string& status, std::mutex& status_mutex)
+                      std::string& status, std::mutex& status_mutex, int audio_volume)
 {
     int32_t sample_rate = 0;
     int8_t channels = 0;
@@ -362,7 +412,7 @@ void run_announcement(unitree::robot::g1::AudioClient& client, const std::string
         return;
     }
 
-    const int32_t volume_result = client.SetVolume(50);
+    const int32_t volume_result = client.SetVolume(audio_volume);
     if (volume_result != 0)
     {
         const std::string error = "SetVolume failed, code=" + std::to_string(volume_result);
@@ -382,7 +432,7 @@ void run_announcement(unitree::robot::g1::AudioClient& client, const std::string
     bool playback_started = false;
     bool failed = false;
     { std::lock_guard<std::mutex> lock(status_mutex);
-      status = std::string(trigger_name) + " playing at 50%"; }
+      status = std::string(trigger_name) + " playing at " + std::to_string(audio_volume) + "%"; }
 
     while (offset < pcm.size() && g_running.load() && !stop_requested.load())
     {
@@ -437,6 +487,7 @@ void run_announcement(unitree::robot::g1::AudioClient& client, const std::string
 
 enum class ArmControlPhase { Motion, Hold };
 
+// 输入 CSV 行，返回按逗号拆分的字段列表并去掉 Windows 行尾符。
 std::vector<std::string> csv_fields(std::string line)
 {
     if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -449,6 +500,7 @@ std::vector<std::string> csv_fields(std::string line)
     return fields;
 }
 
+// 输入轨迹 CSV 路径，返回按 20 ms 采样的 17 关节弧度轨迹；格式错误时抛出异常。
 std::vector<ArmPositions> load_wave(const std::filesystem::path& path)
 {
     std::ifstream input(path);
@@ -500,6 +552,7 @@ struct MotionSample
     ArmPositions positions;
 };
 
+// 输入动作轨迹和起始姿态，返回包含平滑复位、播放及回到首帧的采样序列。
 std::vector<MotionSample> make_wave_sequence(const std::vector<ArmPositions>& wave,
                                             const ArmPositions& start)
 {
@@ -533,6 +586,7 @@ std::vector<MotionSample> make_wave_sequence(const std::vector<ArmPositions>& wa
     return samples;
 }
 
+// 返回本地时间加毫秒组成的文件名时间戳。
 std::string run_timestamp()
 {
     const auto now = std::chrono::system_clock::now();
@@ -545,16 +599,19 @@ std::string run_timestamp()
     return label.str();
 }
 
+// 向输出流写入所有关节名及指定列后缀。
 void write_joint_columns(std::ostream& file, const char* suffix)
 {
     for (const char* joint : kArmJointNames) file << ',' << joint << suffix;
 }
 
+// 向输出流写入弧度数组对应的角度值。
 void write_degree_values(std::ostream& file, const ArmPositions& values)
 {
     for (float value : values) file << ',' << value / kRadiansPerDegree;
 }
 
+// 输入轨迹并在当前目录导出目标角度和角速度预览 CSV。
 void export_wave_preview(const std::vector<ArmPositions>& wave)
 {
     const auto samples = make_wave_sequence(wave, ArmPositions{});
@@ -592,6 +649,7 @@ void export_wave_preview(const std::vector<ArmPositions>& wave)
     std::cout << angle_path << '\n' << velocity_path << '\n';
 }
 
+// 将 17 关节位置、增益和控制权重写入 LowCmd，不负责发布消息。
 void set_arm_positions(LowCmd& command, const ArmPositions& positions,
                        ArmControlPhase phase)
 {
@@ -625,6 +683,7 @@ void set_arm_positions(LowCmd& command, const ArmPositions& positions,
     command.motor_cmd().at(kArmWeightIndex).q(1.f);
 }
 
+// 设置关节命令并发布到 rt/arm_sdk，发布失败时抛出异常。
 void write_arm_positions(unitree::robot::ChannelPublisher<LowCmd>& publisher,
                          LowCmd& command, const ArmPositions& positions,
                          ArmControlPhase phase)
@@ -636,6 +695,7 @@ void write_arm_positions(unitree::robot::ChannelPublisher<LowCmd>& publisher,
     }
 }
 
+// 按轨迹控制手臂并记录反馈；输入回调提供最新状态、模式许可和中止请求。
 void run_arm_motion(unitree::robot::ChannelPublisher<LowCmd>& publisher,
                     LowCmd& command, const std::vector<ArmPositions>& wave,
                     const ArmPositions& start_positions,
@@ -689,6 +749,7 @@ void run_arm_motion(unitree::robot::ChannelPublisher<LowCmd>& publisher,
     std::cout << "Measured feedback: " << path << std::endl;
 }
 
+// 平滑降低手臂控制权重，返回释放命令是否全部成功发布。
 bool release_arm_control(unitree::robot::ChannelPublisher<LowCmd>& publisher,
                          LowCmd& command, const std::atomic<bool>& hold_requested,
                          const std::function<bool()>& mode_allowed)
@@ -712,6 +773,7 @@ bool release_arm_control(unitree::robot::ChannelPublisher<LowCmd>& publisher,
     return publisher.Write(command) && published;
 }
 
+// 输入 LowState，返回解码后的遥控器、关节状态及接收时刻快照。
 RemoteSnapshot decode_remote(const LowState& state)
 {
     // SDK 的 REMOTE_DATA_RX 与官方 40 字节 wire format 对齐，可直接从
@@ -742,6 +804,7 @@ RemoteSnapshot decode_remote(const LowState& state)
     return snapshot;
 }
 
+// 输入摇杆值，返回仪表条上的方向符号。
 char axis_bar(float value)
 {
     if (value > 0.05f) return '+';
@@ -749,6 +812,7 @@ char axis_bar(float value)
     return '|';
 }
 
+// 输入轴标签和值，将单个摇杆条绘制到标准输出。
 void draw_axis(const char* label, float value)
 {
     const int marker = std::clamp(static_cast<int>((value + 1.0f) * 15.0f), 0, 30);
@@ -772,6 +836,7 @@ void draw_axis(const char* label, float value)
               << value << std::noshowpos << '\n';
 }
 
+// 输入遥控器快照、接收状态和动作状态，刷新终端监视页面。
 void draw_page(const RemoteSnapshot& snapshot, bool received, const std::string& led_status,
                const std::string& arm_status)
 {
@@ -788,7 +853,7 @@ void draw_page(const RemoteSnapshot& snapshot, bool received, const std::string&
     }
 #endif
 
-    std::cout << "G1 REMOTE CONTROL MONITOR  |  F1+Y RGB LIGHT\n"
+    std::cout << "G1 REMOTE CONTROL MONITOR\n"
               << "========================================\n"
               << "rt/lowstate: " << (lowstate_live ? "LIVE" : "WAITING / STALE");
     if (received)
@@ -844,12 +909,13 @@ void draw_page(const RemoteSnapshot& snapshot, bool received, const std::string&
     draw_axis("RX", snapshot.rx);
     draw_axis("RY", snapshot.ry);
     std::cout << "  L2 trigger: " << std::fixed << std::setprecision(3) << snapshot.l2
-              << "\n\nF1+Y toggles the light. F1+B or F1+X starts/stops audio.\n"
+              << "\n\nF1+B starts/stops audio with RGB flashing.\n"
               << "F1+START in FSM 4, 500, or 501: start, hold position, restart.\n"
               << "Ctrl+C releases arm control and exits.\n"
               << std::flush;
 }
 
+// 使用合成消息验证遥控器解码、模式保护、关节映射和轨迹序列，无 DDS 初始化。
 int run_self_test()
 {
     LowState state;
@@ -870,9 +936,7 @@ int run_self_test()
         std::cerr << "Decoder self-test failed" << std::endl;
         return 1;
     }
-    if (!is_f1_y_pressed(kF1Mask | kYMask) || is_f1_y_pressed(kF1Mask) ||
-        !is_f1_b_pressed(kF1Mask | kBMask) || is_f1_b_pressed(kF1Mask) ||
-        !is_f1_x_pressed(kF1Mask | kXMask) || is_f1_x_pressed(kF1Mask) ||
+    if (!is_f1_b_pressed(kF1Mask | kBMask) || is_f1_b_pressed(kF1Mask) ||
         !is_f1_start_pressed(kF1Mask | kStartMask) ||
         is_f1_start_pressed(kF1Mask) || is_f1_start_pressed(kStartMask) ||
         !is_rising_edge(true, false) || is_rising_edge(true, true) ||
@@ -975,12 +1039,20 @@ int main(int argc, char** argv)
     {
         return run_self_test();
     }
+    const auto executable_dir = std::filesystem::canonical("/proc/self/exe").parent_path();
+    std::filesystem::path config_path = std::filesystem::current_path() / "remote_control.conf";
+    if (!std::filesystem::exists(config_path)) config_path = executable_dir / "remote_control.conf";
+    if (argc == 3 && std::string(argv[1]) == "--config") config_path = argv[2];
+    else if (argc != 1 && !(argc == 2 && std::string(argv[1]) == "--preview-wave"))
+    {
+        std::cerr << "Usage: remote_control [--config config_path] [--preview-wave] | --self-test\n";
+        return 1;
+    }
     if (argc == 2 && std::string(argv[1]) == "--preview-wave")
     {
         try
         {
-            const auto path = std::filesystem::canonical("/proc/self/exe").parent_path() /
-                "../../trajectories/right_hand_wave_v4.csv";
+            const auto path = load_config(config_path).trajectory_path;
             export_wave_preview(load_wave(path));
             return 0;
         }
@@ -990,26 +1062,16 @@ int main(int argc, char** argv)
             return 1;
         }
     }
-    RgbColor restore_color;
-    if ((argc != 2 && argc != 5) || !parse_restore_color(argc, argv, restore_color))
-    {
-        std::cerr << "Usage: remote_control <network_interface> [restore_R restore_G restore_B]\n"
-                  << "       remote_control --self-test | --preview-wave\n"
-                  << "RGB values must be integers from 0 to 255.\n";
-        return 1;
-    }
-    const std::string announcement_path = get_announcement_path(argv[0]);
-
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
 
     try
     {
-        const auto wave_path = std::filesystem::canonical("/proc/self/exe").parent_path() /
-            "../../trajectories/right_hand_wave_v4.csv";
-        const auto wave = load_wave(wave_path);
+        const AppConfig config = load_config(config_path);
+        const auto wave = load_wave(config.trajectory_path);
+        const std::string announcement_path = config.audio_path.string();
         // Initialize external-PC DDS with domain 0 and the requested interface.
-        unitree::robot::ChannelFactory::Instance()->Init(0, argv[1]);
+        unitree::robot::ChannelFactory::Instance()->Init(0, config.network_interface);
 
         // Separate clients and worker threads keep slow LED RPCs off the audio path.
         unitree::robot::g1::AudioClient audio_client;
@@ -1018,10 +1080,7 @@ int main(int argc, char** argv)
         unitree::robot::g1::AudioClient led_client;
         led_client.Init();
         led_client.SetTimeout(10.0f);
-        std::string led_status = "restore color " +
-            std::to_string(restore_color.red) + "," +
-            std::to_string(restore_color.green) + "," +
-            std::to_string(restore_color.blue);
+        std::string led_status = "idle";
         std::mutex led_status_mutex;
         std::string announcement_status = "idle";
         std::mutex announcement_status_mutex;
@@ -1050,6 +1109,8 @@ int main(int argc, char** argv)
         std::mutex snapshot_mutex;
         std::atomic<bool> received{false};
         bool arm_was_pressed = false;
+        std::atomic<bool> keyboard_arm_requested{false};
+        const bool gamepad_input = config.input_mode == InputMode::Gamepad;
         // 析构时先结束并回收线程，再销毁线程引用的状态和 DDS publisher。
         WorkerThreads workers;
         workers.announcement = std::thread([&]() {
@@ -1059,23 +1120,15 @@ int main(int argc, char** argv)
                 {
                     run_announcement(audio_client, announcement_path,
                                      kAnnouncementApp, "F1+B", g_announcement_stop_requested,
-                                     announcement_status, announcement_status_mutex);
+                                     announcement_status, announcement_status_mutex,
+                                     config.audio_volume);
                     announcement_active.store(false);
-                }
-                else if (g_f1x_announcement_requested.exchange(false))
-                {
-                    run_announcement(audio_client, announcement_path,
-                                     kF1XAnnouncementApp, "F1+X",
-                                     g_f1x_announcement_stop_requested,
-                                     announcement_status, announcement_status_mutex);
-                    g_f1x_announcement_active.store(false);
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }
         });
 
         workers.led = std::thread([&]() {
-            bool yellow_light_active = false;
             auto last_led_call = std::chrono::steady_clock::time_point::min();
             auto next_announcement_color = std::chrono::steady_clock::time_point::min();
             std::size_t announcement_color_index = 0;
@@ -1093,10 +1146,7 @@ int main(int argc, char** argv)
                     now >= next_announcement_color && led_interval_elapsed;
                 const bool announcement_just_finished = announcement_was_active &&
                     !announcement_is_active && led_interval_elapsed;
-                const bool manual_toggle_pending = !announcement_is_active && !announcement_just_finished &&
-                    g_pending_led_toggles.load() > 0 && led_interval_elapsed;
-
-                if (cycle_announcement_color || announcement_just_finished || manual_toggle_pending)
+                if (cycle_announcement_color || announcement_just_finished)
                 {
                     RgbColor target_color;
                     if (cycle_announcement_color)
@@ -1105,17 +1155,7 @@ int main(int argc, char** argv)
                             announcement_color_index++ % announcement_colors.size()];
                         next_announcement_color = now + kLedColorDuration;
                     }
-                    else if (announcement_just_finished)
-                    {
-                        target_color = RgbColor{255, 255, 0};
-                    }
-                    else
-                    {
-                        g_pending_led_toggles.fetch_sub(1);
-                        target_color = yellow_light_active
-                            ? restore_color
-                            : RgbColor{255, 255, 0};
-                    }
+                    else target_color = RgbColor{255, 255, 0};
 
                     const int32_t result = led_client.LedControl(
                         target_color.red, target_color.green, target_color.blue);
@@ -1130,20 +1170,7 @@ int main(int argc, char** argv)
                                 std::to_string(target_color.green) + "," +
                                 std::to_string(target_color.blue) + ")";
                         }
-                        else if (announcement_just_finished)
-                        {
-                            yellow_light_active = true;
-                            led_status = "yellow (255,255,0)";
-                        }
-                        else
-                        {
-                            yellow_light_active = !yellow_light_active;
-                            led_status = yellow_light_active
-                                ? "yellow (255,255,0)"
-                                : "restored (" + std::to_string(restore_color.red) + "," +
-                                      std::to_string(restore_color.green) + "," +
-                                      std::to_string(restore_color.blue) + ")";
-                        }
+                        else led_status = "yellow (255,255,0)";
                     }
                     else
                     {
@@ -1198,7 +1225,7 @@ int main(int argc, char** argv)
                                  &announcement_active, &arm_requested, &arm_active,
                                  &arm_hold_requested, &arm_holding, &arm_hold_positions,
                                  &arm_was_pressed, &get_robot_mode,
-                                 &arm_status, &arm_status_mutex](const void* data) {
+                                 &arm_status, &arm_status_mutex, gamepad_input](const void* data) {
             // DDS 在接收线程调用此回调。这里只解码并加锁更新快照，避免在
             // 回调线程里刷新终端，也避免主线程与回调同时读写 latest。
             const auto& state = *static_cast<const LowState*>(data);
@@ -1212,73 +1239,53 @@ int main(int argc, char** argv)
             }
             received.store(true);
 
-            // 按下组合键时触发一次，保持按住不会重复触发，松开后再次按才重触发。
-            const bool combo_pressed = is_f1_y_pressed(decoded.buttons);
-            const bool combo_was_pressed = g_combo_was_pressed.exchange(combo_pressed);
-            if (is_rising_edge(combo_pressed, combo_was_pressed))
+            if (gamepad_input)
             {
-                g_pending_led_toggles.fetch_add(1);
-            }
-            static bool announcement_was_pressed = false;
-            const bool announcement_pressed = is_f1_b_pressed(decoded.buttons);
-            if (is_rising_edge(announcement_pressed, announcement_was_pressed))
-            {
-                if (announcement_active.load())
+                // 按下沿触发一次，保持按住不重复执行，松开后再次按可重触发。
+                static bool announcement_was_pressed = false;
+                const bool announcement_pressed = is_f1_b_pressed(decoded.buttons);
+                if (is_rising_edge(announcement_pressed, announcement_was_pressed))
                 {
-                    g_announcement_stop_requested.store(true);
-                }
-                else if (!g_f1x_announcement_active.load())
-                {
-                    g_announcement_stop_requested.store(false);
-                    announcement_active.store(true);
-                    g_announcement_requested.store(true);
-                }
-            }
-            announcement_was_pressed = announcement_pressed;
-
-            static bool f1x_was_pressed = false;
-            const bool f1x_pressed = is_f1_x_pressed(decoded.buttons);
-            if (is_rising_edge(f1x_pressed, f1x_was_pressed))
-            {
-                if (g_f1x_announcement_active.load())
-                {
-                    g_f1x_announcement_stop_requested.store(true);
-                }
-                else if (!announcement_active.load())
-                {
-                    g_f1x_announcement_stop_requested.store(false);
-                    g_f1x_announcement_active.store(true);
-                    g_f1x_announcement_requested.store(true);
-                }
-            }
-            f1x_was_pressed = f1x_pressed;
-
-            const bool arm_pressed = is_f1_start_pressed(decoded.buttons);
-            if (is_rising_edge(arm_pressed, arm_was_pressed))
-            {
-                std::lock_guard<std::mutex> lock(arm_status_mutex);
-                if (arm_active && !arm_holding)
-                {
-                    if (!arm_hold_requested.load())
+                    if (announcement_active.load())
                     {
-                        arm_hold_positions = decoded.arm_positions;
-                        arm_hold_requested.store(true);
+                        g_announcement_stop_requested.store(true);
+                    }
+                    else
+                    {
+                        g_announcement_stop_requested.store(false);
+                        announcement_active.store(true);
+                        g_announcement_requested.store(true);
                     }
                 }
-                else if (!is_arm_mode_allowed(mode))
+                announcement_was_pressed = announcement_pressed;
+
+                const bool arm_pressed = is_f1_start_pressed(decoded.buttons);
+                if (is_rising_edge(arm_pressed, arm_was_pressed))
                 {
-                    arm_status = is_fsm_state_fresh(mode)
-                        ? "blocked: FSM " + std::to_string(mode.fsm_id) + " is not 4/500/501"
-                        : "blocked: FSM unavailable or stale";
+                    std::lock_guard<std::mutex> lock(arm_status_mutex);
+                    if (arm_active && !arm_holding)
+                    {
+                        if (!arm_hold_requested.load())
+                        {
+                            arm_hold_positions = decoded.arm_positions;
+                            arm_hold_requested.store(true);
+                        }
+                    }
+                    else if (!is_arm_mode_allowed(mode))
+                    {
+                        arm_status = is_fsm_state_fresh(mode)
+                            ? "blocked: FSM " + std::to_string(mode.fsm_id) + " is not 4/500/501"
+                            : "blocked: FSM unavailable or stale";
+                    }
+                    else
+                    {
+                        if (!arm_holding) arm_hold_requested.store(false);
+                        arm_active = true;
+                        arm_requested = true;
+                    }
                 }
-                else
-                {
-                    if (!arm_holding) arm_hold_requested.store(false);
-                    arm_active = true;
-                    arm_requested = true;
-                }
+                arm_was_pressed = arm_pressed;
             }
-            arm_was_pressed = arm_pressed;
         });
 
         workers.arm = std::thread([&]() {
@@ -1405,11 +1412,46 @@ int main(int argc, char** argv)
             }
         });
 
-        std::cout << "Listening to rt/lowstate on " << argv[1]
-                  << ". F1+Y toggles the RGB light strip, F1+B and F1+X independently toggle the announcement, F1+START starts the arm and waist sequence or holds the current pose. Press Ctrl+C to exit."
+        std::cout << "Listening to rt/lowstate on " << config.network_interface
+                  << ". F1+B starts/stops audio with RGB flashing, F1+START starts the arm and waist sequence or holds the current pose. Press Ctrl+C to exit."
                   << std::endl;
+        if (config.input_mode == InputMode::Keyboard)
+            std::cout << "Keyboard controls: b=announcement, s=arm motion/hold, q=quit" << std::endl;
         while (g_running.load())
         {
+            if (config.input_mode == InputMode::Keyboard)
+            {
+                const char key = read_keyboard_key();
+                if (key == 'b' || key == 'B')
+                {
+                    if (announcement_active.load()) g_announcement_stop_requested.store(true);
+                    else
+                    {
+                        g_announcement_stop_requested.store(false);
+                        announcement_active.store(true);
+                        g_announcement_requested.store(true);
+                    }
+                }
+                else if (key == 's' || key == 'S') keyboard_arm_requested.store(true);
+                else if (key == 'q' || key == 'Q') g_running.store(false);
+            }
+            if (keyboard_arm_requested.exchange(false))
+            {
+                std::lock_guard<std::mutex> lock(arm_status_mutex);
+                if (arm_active && !arm_holding)
+                {
+                    std::lock_guard<std::mutex> snapshot_lock(snapshot_mutex);
+                    arm_hold_positions = latest.arm_positions;
+                    arm_hold_requested.store(true);
+                }
+                else if (is_arm_mode_allowed(get_robot_mode()))
+                {
+                    if (arm_holding) arm_requested = true;
+                    else arm_hold_requested.store(false);
+                    arm_active = true;
+                    if (!arm_holding) arm_requested = true;
+                }
+            }
             // 仪表页由主线程定时绘制，回调收到新消息后会更新 latest 快照。
             RemoteSnapshot snapshot;
             {
