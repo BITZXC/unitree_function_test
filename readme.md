@@ -6,6 +6,10 @@
 
 运行配置位于 `remote_control.conf`，构建时复制到可执行文件同目录。编辑配置即可调整网卡、音量、输入方式和音频/轨迹路径，无需重新编译。相对资源路径从配置文件目录开始向父目录查找，适用于构建目录中的配置副本。键盘模式只响应键盘命令，`b` 启停播报、`s` 启动动作或请求保持当前位置、`q` 退出。
 
+程序每 200 毫秒更新共享监控状态，默认写入 `/tmp/g1_remote_control_status.json`。JSON 包含进程心跳、音频和动作状态/进度/剩余时间，以及腰部 Yaw、Roll、Pitch 当前下发的 Kp/Kd；文件通过临时文件加重命名更新。PC2 可同时运行 `unitree_g1_visualizer_pc2`，由可视化服务读取该文件。两项目的部署目录可以不同。状态文件位置可由 `monitor_status_path` 或环境变量 `G1_REMOTE_CONTROL_STATUS_PATH` 指定；若修改，应让可视化服务的 `--remote-status` 使用相同的绝对路径。
+
+默认动作配置为 `trajectories/trajectory_v5.csv`，通过 `remote_control.conf` 的 `trajectory_path` 可切换轨迹。V5 示例由动作编排器项目导出，播放约 30.62 秒。CSV 时间从零开始，目标采样周期为 20 ms；为兼容导出器的尾帧时间舍入，时间戳允许与 20 ms 栅格相差不超过 1 ms。播放按控制周期逐帧进行，不需要另传轨迹时长。
+
 官方遥控器数据结构说明，`wireless_remote` 是 40 字节数据，按键位于前 4 字节，后续字段依次为 `lx`、`rx`、`ry`、`L2`、`ly`。摇杆数值范围为 -1.0 到 1.0。程序使用 SDK 的 `REMOTE_DATA_RX` 类型解码该结构。
 
 ## 文件结构
@@ -27,6 +31,7 @@ unitree_function_test/
 ├── trajectories/
 │   ├── right_hand_wave_v3.csv
 │   └── right_hand_wave_v4.csv
+│   └── trajectory_v5.csv
 └── 指令集.md
 ```
 
@@ -123,13 +128,13 @@ cd ~/unitree_function_test
 
 ## 轨迹录入与离线测试
 
-`remote_control` 从配置项 `trajectory_path` 指定的 CSV 读取双臂与腰部 17 个关节。轨迹 CSV 需要包含 `time_s` 和关节角度列，角度单位为度，时间从 0 开始并按 20 ms 等间隔递增。轨迹帧数决定播放时长，状态栏会按帧数显示时长。预览和自检只在本机离线运行，不连接或驱动机器人。
+`remote_control` 从配置项 `trajectory_path` 指定的 CSV 读取双臂与腰部 17 个关节。轨迹 CSV 需要包含 `time_s` 和关节角度列，角度单位为度，时间从 0 开始并落在 20 ms 栅格的 1 ms 容差内。轨迹帧数决定播放时长，状态栏会按帧数显示时长。预览和自检只在本机离线运行，不连接或驱动机器人。
 
-把动作编辑器导出的新 CSV 复制到运行程序使用的 V4 文件。结果目录会单独保存本次输入快照，因此下一次更新不会覆盖已有测试记录：
+把动作编辑器导出的新 CSV 复制到运行程序使用的 V5 文件。结果目录会单独保存本次输入快照，因此下一次更新不会覆盖已有测试记录：
 
 ```bash
 cd /home/zxc/unitree_function_test
-cp "/home/zxc/unitree_g1_dance_editor/动作工程/右手挥手20秒V4/右手挥手20秒V4/trajectory.csv" trajectories/right_hand_wave_v4.csv
+cp "/home/zxc/unitree_g1_dance_editor/动作工程/右手挥手30秒V5/trajectory_v5.csv" trajectories/trajectory_v5.csv
 ```
 
 创建以时间戳命名的独立测试目录并复制本次输入快照。随后编译、自检、离线预览并生成角度图、角速度图和测试摘要。命令日志也保存在同一目录：
@@ -139,7 +144,7 @@ set -e
 STAMP=$(date +%Y%m%d_%H%M%S_%3N)
 RESULT_DIR="result/trajectory_${STAMP}"
 mkdir -p "$RESULT_DIR"
-cp trajectories/right_hand_wave_v4.csv "$RESULT_DIR/trajectory.csv"
+cp trajectories/trajectory_v5.csv "$RESULT_DIR/trajectory.csv"
 cmake --build build-laptop --target remote_control --parallel 2
 ./build-laptop/bin/remote_control --self-test > "$RESULT_DIR/self_test.log" 2>&1
 ctest --test-dir build-laptop --output-on-failure > "$RESULT_DIR/ctest.log" 2>&1
@@ -147,7 +152,7 @@ ctest --test-dir build-laptop --output-on-failure > "$RESULT_DIR/ctest.log" 2>&1
 /usr/bin/python3 scripts/plot_wave_preview.py "$RESULT_DIR"
 ```
 
-测试目录包含输入 `trajectory.csv`、程序导出的 `wave_target_angles_*.csv` 和 `wave_target_angular_velocity_*.csv`、对应 PNG 曲线图、`test_summary.txt`、`self_test.log` 和 `ctest.log`。绘图脚本会校验输入时间戳、导出角度和源轨迹的一致性，并检查导出的角速度与 20 ms 中心差分结果。若轨迹 CSV 不存在、关节列缺失、时间戳不从零开始或采样间隔不是 20 ms，程序会报错退出。PC2 测试前先把更新后的 `trajectories/` 和 `scripts/` 随源码同步，再将构建目录换成 `build-pc2`，并使用该机可用的 Python 3、NumPy 和 Matplotlib 运行绘图脚本。
+测试目录包含输入 `trajectory.csv`、程序导出的 `wave_target_angles_*.csv` 和 `wave_target_angular_velocity_*.csv`、对应 PNG 曲线图、`test_summary.txt`、`self_test.log` 和 `ctest.log`。绘图脚本会校验输入时间戳、导出角度和源轨迹的一致性，并检查导出的角速度与 20 ms 中心差分结果。若轨迹 CSV 不存在、关节列缺失、时间戳不从零开始或偏离 20 ms 栅格超过 1 ms，程序会报错退出。PC2 测试前先把更新后的 `trajectories/` 和 `scripts/` 随源码同步，再将构建目录换成 `build-pc2`，并使用该机可用的 Python 3、NumPy 和 Matplotlib 运行绘图脚本。
 
 ## 运行
 
@@ -204,7 +209,7 @@ ip -4 addr
 
 运行程序时可在第二个终端或 SSH 会话中使用 `./ps`（或 `ps`、`pgrep -af remote_control`）查看进程。退出程序按 `Ctrl+C`。
 
-上述接口名仅为本机示例。运行中按 `Ctrl+C` 退出。程序每 100 毫秒更新页面，显示 DDS 状态、tick、模式号、数据新鲜度、当前按下的按键、摇杆位置和灯光状态。
+上述接口名仅为本机示例。运行中按 `Ctrl+C` 退出。程序每 100 毫秒更新页面，显示 DDS 状态、tick、模式号、数据新鲜度、当前按下的按键、摇杆位置和灯光状态。网页还会显示 `remote_control` 进程、语音与动作名称及进度、剩余时间和腰部三个关节的 Kp/Kd。
 
 ### F1+B 播报与灯带闪烁
 

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <csignal>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -54,6 +55,8 @@ constexpr std::array<std::size_t, 17> kArmJointIndices = {
 constexpr std::size_t kArmWeightIndex = 29;
 constexpr auto kArmControlPeriod = std::chrono::milliseconds(20);
 constexpr double kArmControlDt = std::chrono::duration<double>(kArmControlPeriod).count();
+// Allow sub-millisecond timestamp rounding from trajectory exporters.
+constexpr double kTrajectoryTimestampTolerance = 0.001;
 constexpr double kRadiansPerDegree = 0.017453292519943295;
 constexpr double kResetMaxSpeed = 0.5;
 constexpr auto kModeStateMaxAge = std::chrono::milliseconds(250);
@@ -146,8 +149,121 @@ struct AppConfig
     int audio_volume = 40;
     InputMode input_mode = InputMode::Gamepad;
     std::filesystem::path audio_path = "voice/京能数产_年会机器人介绍.wav";
-    std::filesystem::path trajectory_path = "trajectories/right_hand_wave_v4.csv";
+    std::filesystem::path trajectory_path = "trajectories/trajectory_v5.csv";
+    std::filesystem::path monitor_status_path = "/tmp/g1_remote_control_status.json";
+    std::string audio_name;
+    std::string motion_name;
 };
+
+struct MonitorState
+{
+    std::string audio_status = "idle";
+    std::chrono::steady_clock::time_point audio_started{};
+    double audio_duration = 0.0;
+    double audio_elapsed = 0.0;
+    double audio_remaining = 0.0;
+    std::string motion_status = "idle";
+    std::chrono::steady_clock::time_point motion_started{};
+    std::size_t motion_frame = 0;
+    std::size_t motion_total_frames = 0;
+    double motion_duration = 0.0;
+    std::array<float, 3> waist_kp{};
+    std::array<float, 3> waist_kd{};
+    std::string waist_phase = "inactive";
+    bool waist_control_active = false;
+};
+
+std::string json_escape(const std::string& value)
+{
+    std::ostringstream escaped;
+    for (const unsigned char character : value)
+    {
+        switch (character)
+        {
+            case '"': escaped << "\\\""; break;
+            case '\\': escaped << "\\\\"; break;
+            case '\b': escaped << "\\b"; break;
+            case '\f': escaped << "\\f"; break;
+            case '\n': escaped << "\\n"; break;
+            case '\r': escaped << "\\r"; break;
+            case '\t': escaped << "\\t"; break;
+            default:
+                if (character < 0x20)
+                    escaped << "\\u" << std::hex << std::setw(4) << std::setfill('0')
+                            << static_cast<unsigned int>(character) << std::dec;
+                else
+                    escaped << character;
+        }
+    }
+    return escaped.str();
+}
+
+uint64_t epoch_milliseconds()
+{
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+}
+
+uint64_t process_id()
+{
+#if defined(__unix__) || defined(__APPLE__)
+    return static_cast<uint64_t>(getpid());
+#else
+    return 0;
+#endif
+}
+
+void write_monitor_status(const std::filesystem::path& path, const std::string& audio_name,
+                          const std::string& audio_file, const std::string& motion_name,
+                          const std::string& motion_file, const MonitorState& state,
+                          bool running)
+{
+    const auto now = std::chrono::steady_clock::now();
+    const double audio_elapsed = state.audio_status == "playing"
+        ? std::clamp(std::chrono::duration<double>(now - state.audio_started).count(),
+                     0.0, state.audio_duration)
+        : state.audio_elapsed;
+    const double audio_remaining = state.audio_status == "playing"
+        ? std::max(0.0, state.audio_duration - audio_elapsed)
+        : state.audio_remaining;
+    const double motion_elapsed = state.motion_started.time_since_epoch().count() == 0
+        ? 0.0
+        : std::max(0.0, std::chrono::duration<double>(now - state.motion_started).count());
+    const double motion_remaining = state.motion_status == "resetting" ||
+                                    state.motion_status == "playback" ||
+                                    state.motion_status == "returning"
+        ? std::max(0.0, state.motion_duration - motion_elapsed)
+        : 0.0;
+    const std::filesystem::path temporary_path = path.string() + ".tmp." + std::to_string(process_id());
+    if (!path.parent_path().empty())
+        std::filesystem::create_directories(path.parent_path());
+    std::ofstream output(temporary_path, std::ios::trunc);
+    output.exceptions(std::ios::failbit | std::ios::badbit);
+    output << std::fixed << std::setprecision(3)
+           << "{\"schema\":1,\"running\":" << (running ? "true" : "false")
+           << ",\"pid\":" << process_id()
+           << ",\"heartbeatMs\":" << epoch_milliseconds()
+           << ",\"audio\":{\"name\":\"" << json_escape(audio_name)
+           << "\",\"file\":\"" << json_escape(audio_file)
+           << "\",\"status\":\"" << json_escape(state.audio_status)
+           << "\",\"elapsedSec\":" << audio_elapsed
+           << ",\"durationSec\":" << state.audio_duration
+           << ",\"remainingSec\":" << audio_remaining << "}"
+           << ",\"motion\":{\"name\":\"" << json_escape(motion_name)
+           << "\",\"file\":\"" << json_escape(motion_file)
+           << "\",\"status\":\"" << json_escape(state.motion_status)
+           << "\",\"frame\":" << state.motion_frame
+           << ",\"totalFrames\":" << state.motion_total_frames
+           << ",\"durationSec\":" << state.motion_duration
+           << ",\"elapsedSec\":" << motion_elapsed
+           << ",\"remainingSec\":" << motion_remaining << "}"
+           << ",\"waist\":{\"phase\":\"" << json_escape(state.waist_phase)
+           << "\",\"controlActive\":" << (state.waist_control_active ? "true" : "false")
+           << ",\"kp\":[" << state.waist_kp[0] << ',' << state.waist_kp[1] << ',' << state.waist_kp[2]
+           << "],\"kd\":[" << state.waist_kd[0] << ',' << state.waist_kd[1] << ',' << state.waist_kd[2] << "]}}";
+    output.close();
+    std::filesystem::rename(temporary_path, path);
+}
 
 // 每次调用最多等待 100 ms 并返回一个按键；非终端输入返回空值。
 char read_keyboard_key()
@@ -220,6 +336,9 @@ AppConfig load_config(const std::filesystem::path& config_path)
         }
         else if (key == "audio_path") config.audio_path = value;
         else if (key == "trajectory_path") config.trajectory_path = value;
+        else if (key == "monitor_status_path") config.monitor_status_path = value;
+        else if (key == "audio_name") config.audio_name = value;
+        else if (key == "motion_name") config.motion_name = value;
         else throw std::runtime_error("Unknown config key: " + key);
     }
     if (config.network_interface.empty() || config.audio_path.empty() || config.trajectory_path.empty())
@@ -237,6 +356,10 @@ AppConfig load_config(const std::filesystem::path& config_path)
     };
     config.audio_path = resolve_resource(config.audio_path);
     config.trajectory_path = resolve_resource(config.trajectory_path);
+    if (config.monitor_status_path.is_relative())
+        config.monitor_status_path = base / config.monitor_status_path;
+    if (config.audio_name.empty()) config.audio_name = config.audio_path.stem().string();
+    if (config.motion_name.empty()) config.motion_name = config.trajectory_path.stem().string();
     return config;
 }
 
@@ -399,8 +522,21 @@ bool load_pcm_wave(const std::string& path, std::vector<uint8_t>& pcm,
 void run_announcement(unitree::robot::g1::AudioClient& client, const std::string& announcement_path,
                       const char* app_name, const char* trigger_name,
                       const std::atomic<bool>& stop_requested,
-                      std::string& status, std::mutex& status_mutex, int audio_volume)
+                      std::string& status, std::mutex& status_mutex, int audio_volume,
+                      MonitorState& monitor, std::mutex& monitor_mutex)
 {
+    const auto set_audio_monitor = [&](const std::string& value) {
+        std::lock_guard<std::mutex> lock(monitor_mutex);
+        if (monitor.audio_status == "playing")
+        {
+            monitor.audio_elapsed = std::clamp(
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - monitor.audio_started).count(),
+                0.0, monitor.audio_duration);
+        }
+        if (value == "finished") monitor.audio_elapsed = monitor.audio_duration;
+        monitor.audio_status = value;
+        monitor.audio_remaining = std::max(0.0, monitor.audio_duration - monitor.audio_elapsed);
+    };
     int32_t sample_rate = 0;
     int8_t channels = 0;
     std::vector<uint8_t> pcm;
@@ -408,6 +544,7 @@ void run_announcement(unitree::robot::g1::AudioClient& client, const std::string
     {
         const std::string error = "announcement WAV format error";
         { std::lock_guard<std::mutex> lock(status_mutex); status = error; }
+        set_audio_monitor("error");
         std::cerr << error << std::endl;
         return;
     }
@@ -417,6 +554,7 @@ void run_announcement(unitree::robot::g1::AudioClient& client, const std::string
     {
         const std::string error = "SetVolume failed, code=" + std::to_string(volume_result);
         { std::lock_guard<std::mutex> lock(status_mutex); status = error; }
+        set_audio_monitor("error");
         std::cerr << error << std::endl;
         return;
     }
@@ -431,6 +569,14 @@ void run_announcement(unitree::robot::g1::AudioClient& client, const std::string
     size_t offset = 0;
     bool playback_started = false;
     bool failed = false;
+    {
+        std::lock_guard<std::mutex> lock(monitor_mutex);
+        monitor.audio_duration = std::chrono::duration<double>(playback_duration).count();
+        monitor.audio_started = std::chrono::steady_clock::now();
+        monitor.audio_elapsed = 0.0;
+        monitor.audio_remaining = monitor.audio_duration;
+        monitor.audio_status = "playing";
+    }
     { std::lock_guard<std::mutex> lock(status_mutex);
       status = std::string(trigger_name) + " playing at " + std::to_string(audio_volume) + "%"; }
 
@@ -443,6 +589,7 @@ void run_announcement(unitree::robot::g1::AudioClient& client, const std::string
         {
             const std::string error = "audio stream failed, code=" + std::to_string(play_result);
             { std::lock_guard<std::mutex> lock(status_mutex); status = error; }
+            set_audio_monitor("error");
             std::cerr << error << std::endl;
             failed = true;
             break;
@@ -478,6 +625,8 @@ void run_announcement(unitree::robot::g1::AudioClient& client, const std::string
                 (stop_requested.load() ? " stopped" : " finished");
         }
     }
+    if (!failed)
+        set_audio_monitor(stop_requested.load() ? "stopped" : "finished");
     if (failed)
     {
         std::lock_guard<std::mutex> lock(status_mutex);
@@ -530,8 +679,10 @@ std::vector<ArmPositions> load_wave(const std::filesystem::path& path)
                 throw std::runtime_error("Invalid number on CSV line " + std::to_string(wave.size() + 2));
             return value;
         };
-        if (std::abs(number(time_column) - wave.size() * kArmControlDt) > 1e-6)
-            throw std::runtime_error("Expected 20 ms CSV timestamps starting at zero");
+        const double timestamp = number(time_column);
+        if ((wave.empty() && std::abs(timestamp) > 1e-6) ||
+            std::abs(timestamp - wave.size() * kArmControlDt) > kTrajectoryTimestampTolerance)
+            throw std::runtime_error("Expected timestamps on a 20 ms grid, allowing up to 1 ms rounding error");
         ArmPositions positions{};
         for (std::size_t joint = 0; joint < positions.size(); ++joint)
         {
@@ -666,13 +817,13 @@ void set_arm_positions(LowCmd& command, const ArmPositions& positions,
             switch (joint)
             {
                 case kWaistYawIndex:
-                    kp = 100.f;//200
-                    kd = 2.0f;//3
+                    kp = 200.f;//200
+                    kd = 3.0f;//3
                     break;
                 case kWaistRollIndex:
                 case kWaistPitchIndex:
-                    kp = 100.f;//150
-                    kd = 2.0f;//2
+                    kp = 300.f;//150
+                    kd = 4.0f;//2
                     break;
             }
         }
@@ -686,9 +837,24 @@ void set_arm_positions(LowCmd& command, const ArmPositions& positions,
 // 设置关节命令并发布到 rt/arm_sdk，发布失败时抛出异常。
 void write_arm_positions(unitree::robot::ChannelPublisher<LowCmd>& publisher,
                          LowCmd& command, const ArmPositions& positions,
-                         ArmControlPhase phase)
+                         ArmControlPhase phase, MonitorState* monitor = nullptr,
+                         std::mutex* monitor_mutex = nullptr)
 {
     set_arm_positions(command, positions, phase);
+    if (monitor && monitor_mutex)
+    {
+        std::lock_guard<std::mutex> lock(*monitor_mutex);
+        const std::array<std::size_t, 3> waist_indices = {
+            kWaistYawIndex, kWaistRollIndex, kWaistPitchIndex};
+        for (std::size_t index = 0; index < waist_indices.size(); ++index)
+        {
+            const auto& motor = command.motor_cmd().at(waist_indices[index]);
+            monitor->waist_kp[index] = motor.kp();
+            monitor->waist_kd[index] = motor.kd();
+        }
+        monitor->waist_phase = phase == ArmControlPhase::Motion ? "motion" : "hold";
+        monitor->waist_control_active = true;
+    }
     if (!publisher.Write(command))
     {
         throw std::runtime_error("rt/arm_sdk publish failed");
@@ -702,9 +868,18 @@ void run_arm_motion(unitree::robot::ChannelPublisher<LowCmd>& publisher,
                     const std::function<RemoteSnapshot()>& read_snapshot,
                     const std::function<bool()>& mode_allowed,
                     const std::atomic<bool>& stop_requested,
-                    std::string& status, std::mutex& status_mutex)
+                    std::string& status, std::mutex& status_mutex,
+                    MonitorState& monitor, std::mutex& monitor_mutex)
 {
     const auto samples = make_wave_sequence(wave, start_positions);
+    {
+        std::lock_guard<std::mutex> lock(monitor_mutex);
+        monitor.motion_started = std::chrono::steady_clock::now();
+        monitor.motion_frame = 0;
+        monitor.motion_total_frames = samples.size();
+        monitor.motion_duration = samples.size() * kArmControlDt;
+        monitor.motion_status = "resetting";
+    }
     std::ostringstream playback_status;
     playback_status << "playing V4 (" << std::fixed << std::setprecision(2)
                     << (wave.size() - 1) * kArmControlDt << " s)";
@@ -717,8 +892,9 @@ void run_arm_motion(unitree::robot::ChannelPublisher<LowCmd>& publisher,
     log << '\n' << std::fixed << std::setprecision(6);
     const auto started = std::chrono::steady_clock::now();
     MotionStage previous = MotionStage::Return;
-    for (const auto& sample : samples)
+    for (std::size_t frame = 0; frame < samples.size(); ++frame)
     {
+        const auto& sample = samples[frame];
         if (!g_running.load() || stop_requested.load() || !mode_allowed()) break;
         const auto feedback = read_snapshot();
         const auto now = std::chrono::steady_clock::now();
@@ -737,7 +913,18 @@ void run_arm_motion(unitree::robot::ChannelPublisher<LowCmd>& publisher,
             }
             previous = sample.stage;
         }
-        write_arm_positions(publisher, command, sample.positions, ArmControlPhase::Motion);
+        {
+            std::lock_guard<std::mutex> lock(monitor_mutex);
+            monitor.motion_frame = frame + 1;
+            switch (sample.stage)
+            {
+                case MotionStage::Reset: monitor.motion_status = "resetting"; break;
+                case MotionStage::Playback: monitor.motion_status = "playback"; break;
+                case MotionStage::Return: monitor.motion_status = "returning"; break;
+            }
+        }
+        write_arm_positions(publisher, command, sample.positions, ArmControlPhase::Motion,
+                            &monitor, &monitor_mutex);
         log << std::chrono::duration<double>(feedback.received_at - started).count()
             << ',' << feedback.tick;
         write_degree_values(log, feedback.arm_positions);
@@ -746,6 +933,17 @@ void run_arm_motion(unitree::robot::ChannelPublisher<LowCmd>& publisher,
         std::this_thread::sleep_until(now + kArmControlPeriod);
     }
     log.close();
+    {
+        std::lock_guard<std::mutex> lock(monitor_mutex);
+        if (monitor.motion_frame >= monitor.motion_total_frames)
+            monitor.motion_status = "finished";
+        else if (stop_requested.load())
+            monitor.motion_status = "holding";
+        else if (!g_running.load())
+            monitor.motion_status = "stopped";
+        else
+            monitor.motion_status = "stopped";
+    }
     std::cout << "Measured feedback: " << path << std::endl;
 }
 
@@ -1067,7 +1265,11 @@ int main(int argc, char** argv)
 
     try
     {
-        const AppConfig config = load_config(config_path);
+        AppConfig config = load_config(config_path);
+        if (const char* monitor_path = std::getenv("G1_REMOTE_CONTROL_STATUS_PATH"))
+        {
+            if (*monitor_path != '\0') config.monitor_status_path = monitor_path;
+        }
         const auto wave = load_wave(config.trajectory_path);
         const std::string announcement_path = config.audio_path.string();
         // Initialize external-PC DDS with domain 0 and the requested interface.
@@ -1085,6 +1287,8 @@ int main(int argc, char** argv)
         std::string announcement_status = "idle";
         std::mutex announcement_status_mutex;
         std::atomic<bool> announcement_active{false};
+        MonitorState monitor_state;
+        std::mutex monitor_mutex;
         unitree::robot::ChannelPublisher<LowCmd> arm_publisher("rt/arm_sdk");
         arm_publisher.InitChannel();
         std::string arm_status = "idle";
@@ -1121,7 +1325,7 @@ int main(int argc, char** argv)
                     run_announcement(audio_client, announcement_path,
                                      kAnnouncementApp, "F1+B", g_announcement_stop_requested,
                                      announcement_status, announcement_status_mutex,
-                                     config.audio_volume);
+                                     config.audio_volume, monitor_state, monitor_mutex);
                     announcement_active.store(false);
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -1324,7 +1528,8 @@ int main(int argc, char** argv)
                         {
                             run_arm_motion(arm_publisher, command, wave, start_snapshot.arm_positions,
                                            read_snapshot, mode_allowed, arm_hold_requested,
-                                           arm_status, arm_status_mutex);
+                                           arm_status, arm_status_mutex, monitor_state,
+                                           monitor_mutex);
                         }
                         if (!release_arm_control(arm_publisher, command, arm_hold_requested,
                                                  mode_allowed))
@@ -1342,6 +1547,8 @@ int main(int argc, char** argv)
                                 hold_positions = arm_hold_positions;
                                 arm_holding = true;
                                 arm_status = "holding position";
+                                std::lock_guard<std::mutex> monitor_lock(monitor_mutex);
+                                monitor_state.motion_status = "holding";
                             }
                         }
                         if (hold)
@@ -1360,7 +1567,8 @@ int main(int argc, char** argv)
                                 }
                                 if (restart) break;
                                 write_arm_positions(arm_publisher, command, hold_positions,
-                                                    ArmControlPhase::Hold);
+                                                    ArmControlPhase::Hold, &monitor_state,
+                                                    &monitor_mutex);
                                 std::this_thread::sleep_for(kArmControlPeriod);
                             }
                             if (g_running.load() && mode_allowed()) continue;
@@ -1369,6 +1577,8 @@ int main(int argc, char** argv)
                     catch (const std::exception& exception)
                     {
                         error = exception.what();
+                        std::lock_guard<std::mutex> monitor_lock(monitor_mutex);
+                        monitor_state.motion_status = "error";
                     }
                     try
                     {
@@ -1390,6 +1600,11 @@ int main(int argc, char** argv)
                         arm_holding = false;
                         arm_requested = false;
                     }
+                    {
+                        std::lock_guard<std::mutex> lock(monitor_mutex);
+                        monitor_state.waist_control_active = false;
+                        monitor_state.waist_phase = "inactive";
+                    }
                     if (!error.empty()) std::cerr << "Arm motion: " << error << std::endl;
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -1410,6 +1625,11 @@ int main(int argc, char** argv)
             {
                 std::cerr << "Arm control release failed: " << exception.what() << std::endl;
             }
+            {
+                std::lock_guard<std::mutex> lock(monitor_mutex);
+                monitor_state.waist_control_active = false;
+                monitor_state.waist_phase = "inactive";
+            }
         });
 
         std::cout << "Listening to rt/lowstate on " << config.network_interface
@@ -1417,6 +1637,8 @@ int main(int argc, char** argv)
                   << std::endl;
         if (config.input_mode == InputMode::Keyboard)
             std::cout << "Keyboard controls: b=announcement, s=arm motion/hold, q=quit" << std::endl;
+        auto last_monitor_write = std::chrono::steady_clock::time_point::min();
+        auto last_monitor_warning = std::chrono::steady_clock::time_point::min();
         while (g_running.load())
         {
             if (config.input_mode == InputMode::Keyboard)
@@ -1475,6 +1697,33 @@ int main(int argc, char** argv)
             }
             draw_page(snapshot, received.load(), current_led_status + " | " + current_announcement_status,
                       current_arm_status);
+            const auto now = std::chrono::steady_clock::now();
+            if (last_monitor_write == std::chrono::steady_clock::time_point::min() ||
+                now - last_monitor_write >= std::chrono::milliseconds(200))
+            {
+                MonitorState monitor_snapshot;
+                {
+                    std::lock_guard<std::mutex> lock(monitor_mutex);
+                    monitor_snapshot = monitor_state;
+                }
+                try
+                {
+                    write_monitor_status(config.monitor_status_path, config.audio_name,
+                                         config.audio_path.filename().string(), config.motion_name,
+                                         config.trajectory_path.filename().string(),
+                                         monitor_snapshot, true);
+                    last_monitor_write = now;
+                }
+                catch (const std::exception& error)
+                {
+                    if (last_monitor_warning == std::chrono::steady_clock::time_point::min() ||
+                        now - last_monitor_warning >= std::chrono::seconds(5))
+                    {
+                        std::cerr << "Monitor status write failed: " << error.what() << std::endl;
+                        last_monitor_warning = now;
+                    }
+                }
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
         subscriber->CloseChannel();
@@ -1483,6 +1732,21 @@ int main(int argc, char** argv)
             if (worker->joinable()) worker->join();
         }
         mode_subscriber->CloseChannel();
+        MonitorState monitor_snapshot;
+        {
+            std::lock_guard<std::mutex> lock(monitor_mutex);
+            monitor_snapshot = monitor_state;
+        }
+        try
+        {
+            write_monitor_status(config.monitor_status_path, config.audio_name,
+                                 config.audio_path.filename().string(), config.motion_name,
+                                 config.trajectory_path.filename().string(), monitor_snapshot, false);
+        }
+        catch (const std::exception& error)
+        {
+            std::cerr << "Final monitor status write failed: " << error.what() << std::endl;
+        }
         std::cout << "\nStopped.\n";
     }
     catch (const std::exception& error)

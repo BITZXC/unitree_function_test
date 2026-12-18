@@ -16,6 +16,7 @@ import numpy as np
 
 
 CONTROL_DT = 0.02
+TIMESTAMP_TOLERANCE = 0.001
 RESET_MAX_SPEED_RAD_S = 0.5
 ARM_JOINTS = (
     "left_shoulder_pitch_joint",
@@ -136,8 +137,10 @@ def validate_preview(directory, source_fields, source_rows):
 
     source_time = values(source_rows, "time_s", "trajectory.csv")
     expected_source_time = np.arange(len(source_rows), dtype=float) * CONTROL_DT
-    if not np.allclose(source_time, expected_source_time, atol=1e-6, rtol=0):
-        raise ValueError("Source time_s must start at zero and advance in 20 ms steps")
+    if abs(source_time[0]) > 1e-6 or not np.allclose(
+        source_time, expected_source_time, atol=TIMESTAMP_TOLERANCE, rtol=0
+    ):
+        raise ValueError("Source time_s must start at zero and stay within 1 ms of a 20 ms grid")
     source_positions = matrix(source_rows, required_source_fields, "trajectory.csv")
 
     angle_time = values(angle_rows, "time_s", angle_path)
@@ -285,8 +288,8 @@ def main():
             "groups": GROUP_LABELS_ZH,
             "joints": JOINT_LABELS_ZH,
             "waist": ("腰 Yaw", "腰 Roll", "腰 Pitch"),
-            "angle_title": "G1 关节角 · V4",
-            "speed_title": "G1 角速度 · V4",
+            "angle_title": "G1 关节角 · 轨迹",
+            "speed_title": "G1 角速度 · 轨迹",
             "offline": "离线预览",
             "central_difference": "目标角中心差分",
             "time_axis": "时间 (s)",
@@ -297,8 +300,8 @@ def main():
             "groups": GROUP_LABELS_EN,
             "joints": JOINT_LABELS_EN,
             "waist": ("Yaw", "Roll", "Pitch"),
-            "angle_title": "G1 Joint Angles · V4",
-            "speed_title": "G1 Angular Velocities · V4",
+            "angle_title": "G1 Joint Angles · Trajectory",
+            "speed_title": "G1 Angular Velocities · Trajectory",
             "offline": "Offline preview",
             "central_difference": "target-angle central differences",
             "time_axis": "Time (s)",
@@ -325,7 +328,8 @@ def main():
         f"Return duration: {data['angle_time'][-1] - playback_end:.2f} s\n"
         f"Total preview duration: {data['angle_time'][-1]:.2f} s\n"
         f"Preview samples: {len(data['angle_time'])}\n"
-        f"Peak absolute target speed: {peak_speed:.6f} deg/s\n"
+        f"Peak absolute target speed: {abs(peak_speed):.6f} deg/s\n"
+        f"Signed target speed at peak: {peak_speed:.6f} deg/s\n"
         f"Peak-speed joint: {peak_joint}\n"
         f"Peak-speed time: {data['angle_time'][peak_index[0]]:.2f} s\n"
         "Validation: source timestamps, playback angles and central-difference velocities passed\n"
