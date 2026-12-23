@@ -380,7 +380,8 @@ bool is_f1_start_pressed(uint16_t buttons)
 // 输入机器人 FSM 编号，返回手臂动作允许的模式判定。
 bool is_supported_arm_fsm(uint32_t fsm_id)
 {
-    return fsm_id == 4 || fsm_id == 500 || fsm_id == 501;
+    return fsm_id == 4 || fsm_id == 500 || fsm_id == 501 ||
+           fsm_id == 801 || fsm_id == 802;
 }
 
 // 输入机器型号模式编号，返回其腰部 roll/pitch 轴是否可由轨迹控制。
@@ -1108,7 +1109,7 @@ void draw_page(const RemoteSnapshot& snapshot, bool received, const std::string&
     draw_axis("RY", snapshot.ry);
     std::cout << "  L2 trigger: " << std::fixed << std::setprecision(3) << snapshot.l2
               << "\n\nF1+B starts/stops audio with RGB flashing.\n"
-              << "F1+START in FSM 4, 500, or 501: start, hold position, restart.\n"
+              << "F1+START in FSM 4, 500, 501, 801, or 802: start, hold position, restart.\n"
               << "Ctrl+C releases arm control and exits.\n"
               << std::flush;
 }
@@ -1147,12 +1148,15 @@ int run_self_test()
     const RobotModeSnapshot fsm_4{4, true, now};
     const RobotModeSnapshot fsm_500{500, true, now};
     const RobotModeSnapshot fsm_501{501, true, now};
+    const RobotModeSnapshot fsm_801{801, true, now};
+    const RobotModeSnapshot fsm_802{802, true, now};
     const RobotModeSnapshot fsm_1{1, true, now};
     const RobotModeSnapshot no_fsm{};
     const RobotModeSnapshot stale_fsm{500, true, now - kModeStateMaxAge -
                                                      std::chrono::milliseconds(1)};
     if (!is_arm_mode_allowed(fsm_4, now) || !is_arm_mode_allowed(fsm_500, now) ||
-        !is_arm_mode_allowed(fsm_501, now) || is_arm_mode_allowed(fsm_1, now) ||
+        !is_arm_mode_allowed(fsm_501, now) || !is_arm_mode_allowed(fsm_801, now) ||
+        !is_arm_mode_allowed(fsm_802, now) || is_arm_mode_allowed(fsm_1, now) ||
         is_arm_mode_allowed(no_fsm, now) || is_arm_mode_allowed(stale_fsm, now))
     {
         std::cerr << "Arm FSM guard test failed" << std::endl;
@@ -1478,7 +1482,8 @@ int main(int argc, char** argv)
                     else if (!is_arm_mode_allowed(mode))
                     {
                         arm_status = is_fsm_state_fresh(mode)
-                            ? "blocked: FSM " + std::to_string(mode.fsm_id) + " is not 4/500/501"
+                            ? "blocked: FSM " + std::to_string(mode.fsm_id) +
+                                  " is not 4/500/501/801/802"
                             : "blocked: FSM unavailable or stale";
                     }
                     else
