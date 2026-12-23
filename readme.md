@@ -30,7 +30,7 @@ unitree_function_test/
 │   └── remote_control_audio.cpp
 ├── trajectories/
 │   ├── right_hand_wave_v3.csv
-│   └── right_hand_wave_v4.csv
+│   ├── right_hand_wave_v4.csv
 │   └── trajectory_v5.csv
 └── 指令集.md
 ```
@@ -293,3 +293,17 @@ CMake 为目标设置了 SDK DDS 库的运行时搜索路径。若仍报告找�
 └────────┴────────────┘  
 - 轨迹数据要求
 采样率20ms
+
+## wifi热点ip 变更如何查询
+在 Linux 上扫描同一局域网设备：
+
+1. 查看无线网卡 IP 和网段：
+
+   ip -4 addr show dev wlp0s20f3
+
+   例如 10.23.179.108/24 表示所在网段是 10.23.179.0/24。
+2. 用 Nmap 做主机发现：
+
+   nmap -sn 10.23.179.0/24
+3. 若远程桌面能上去，可视化上不去。可能是因为开了vpn
+-sn 只探测哪些设备在线，不扫描端口。扫描结果可能漏掉不响应探测的设备，热点或路由器的 DHCP 客户端列表通常更完整。
