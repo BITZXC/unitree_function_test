@@ -316,7 +316,7 @@ stateDiagram-v2
     Standby --> Performance : F1+START 开始
     Performance --> Stopped : F1+START 暂停
     Stopped --> Performance : F1+START 续播
-    Performance --> Standby : 轨迹结束
+    Performance --> Resetting : 轨迹结束，回默认姿态
     Standby --> Resetting : F1+F2
     Stopped --> Resetting : F1+F2
     Resetting --> ResetStopped : F1+START 暂停
@@ -326,13 +326,15 @@ stateDiagram-v2
 
 | 当前状态 | F1+START | F1+F2 | 每个控制周期的目标 |
 |---|---|---|---|
-| 待机 `Standby` | 开始表演 | 开始复位 | 只发布一次 `kNotUsedJoint.q=0` 释放控制权，不发送关节目标 |
-| 表演 `Performance` | 暂停并记录进度 | 忽略 | 先过渡到所选 CSV 首帧，再逐帧播放 |
+| 待机 `Standby` | 开始表演 | 开始复位 | 逐步将 `kNotUsedJoint.q` 降到 `0`，不发送关节目标 |
+| 表演 `Performance` | 暂停并记录进度 | 忽略 | 先过渡到所选 CSV 首帧，再逐帧播放；播放结束后自动复位 |
 | 停止 `Stopped` | 从保存的进度续播 | 放弃续播，开始复位 | 重复发送暂停时保存的反馈姿态，播放帧号冻结 |
 | 复位 `Resetting` | 暂停复位 | 忽略 | 逐帧过渡到固定默认姿态 |
 | 复位停止 `ResetStopped` | 从保存的姿态重新规划复位 | 忽略 | 重复发送暂停复位时保存的反馈姿态 |
 
-**停止和复位停止仍在控制电机。** 在允许的 FSM 下，程序以 20 ms 为目标周期向 `rt/arm_sdk` 发布指令，四个非待机状态都使用 `ArmControlPhase::Motion`，控制权重为 `1.0`。待机只发布一次 `kNotUsedJoint.q=0`，不发送关节目标，也不会自动复位。如果尚未收到 `rt/lowstate` 或反馈超过 250 ms，程序暂停发送和推进帧号。表演和复位完成后均回到待机。FSM `801/802` 时，主循环调用 `SetSpeedMode(1)`，官方定义为走跑模式最高速度 `2.0 m/s`。
+**停止和复位停止仍在控制电机。** 在允许的 FSM 下，程序以 20 ms 为目标周期向 `rt/arm_sdk` 发布指令。机械臂控制权重 `kNotUsedJoint.q` 在 `0` 和 `1` 之间按 1 秒线性渐变，每 20 ms 更新一次，共 50 步。待机时权重逐步降到 `0`，不发送新的关节角目标；开始表演或复位时权重从 `0` 逐步升到 `1`，并停留在首个目标帧直到权重到达 `1`，之后才推进轨迹。停止和复位停止继续以权重 `1` 发送保存姿态。表演轨迹结束后自动从当前反馈姿态复位到固定默认姿态，复位完成后才进入待机。若尚未收到 `rt/lowstate` 或反馈超过 250 ms，程序暂停发送和推进帧号。FSM `801/802` 时，主循环调用 `SetSpeedMode(1)`，官方定义为走跑模式最高速度 `2.0 m/s`。
+
+官方 G1 SDK 的 [手臂 7 轴示例](https://github.com/unitreerobotics/unitree_sdk2/blob/master/example/g1/high_level/g1_arm7_sdk_dds_example.cpp)将退出阶段设为 2 秒，但示例的 `weight_rate=0.2`、20 ms 周期和 100 帧循环只会把权重从 `1` 降到约 `0.6`，之后再单独发送 `0`。本程序按 1 秒时长，在 50 步内完整平滑到端点，不做最后的突变归零。
 
 > 官方高层运动服务文档对 DDS 上肢接口列出的支持模式有限，未明确确认走跑运控下 `rt/arm_sdk` 的兼容性。启用该模式前需在受控条件下验证具体机器人、固件和 SDK 组合。
 

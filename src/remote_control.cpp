@@ -56,6 +56,8 @@ constexpr std::array<std::size_t, 17> kArmJointIndices = {
 constexpr std::size_t kArmWeightIndex = 29;
 constexpr auto kArmControlPeriod = std::chrono::milliseconds(20);
 constexpr double kArmControlDt = std::chrono::duration<double>(kArmControlPeriod).count();
+constexpr double kArmWeightTransitionDuration = 1.0;
+constexpr double kArmWeightStep = kArmControlDt / kArmWeightTransitionDuration;
 // Allow sub-millisecond timestamp rounding from trajectory exporters.
 constexpr double kTrajectoryTimestampTolerance = 0.001;
 constexpr double kRadiansPerDegree = 0.017453292519943295;
@@ -497,6 +499,16 @@ bool is_rising_edge(bool pressed, bool was_pressed)
     return pressed && !was_pressed;
 }
 
+float step_arm_weight(float current, bool engaging)
+{
+    const float delta = static_cast<float>(kArmWeightStep);
+    const float next = engaging ? std::min(1.f, current + delta)
+                                : std::max(0.f, current - delta);
+    if (engaging && next >= 1.f - delta * 0.5f) return 1.f;
+    if (!engaging && next <= delta * 0.5f) return 0.f;
+    return next;
+}
+
 // 等待截止时刻或停止请求，返回等待期间程序是否仍应继续。
 bool wait_until(std::chrono::steady_clock::time_point deadline,
                 const std::atomic<bool>& stop_requested)
@@ -878,7 +890,7 @@ void export_wave_preview(const std::vector<ArmPositions>& wave)
 
 // 将 17 关节位置、增益和控制权重写入 LowCmd，不负责发布消息。
 void set_arm_positions(LowCmd& command, const ArmPositions& positions,
-                       ArmControlPhase phase)
+                       ArmControlPhase phase, float weight = 1.f)
 {
     for (std::size_t index = 0; index < positions.size(); ++index)
     {
@@ -907,16 +919,17 @@ void set_arm_positions(LowCmd& command, const ArmPositions& positions,
         motor.kd(kd);
         motor.tau(0.f);
     }
-    command.motor_cmd().at(kArmWeightIndex).q(1.f);
+    command.motor_cmd().at(kArmWeightIndex).q(std::clamp(weight, 0.f, 1.f));
 }
 
 // 设置关节命令并发布到 rt/arm_sdk，发布失败时抛出异常。
 void write_arm_positions(unitree::robot::ChannelPublisher<LowCmd>& publisher,
                          LowCmd& command, const ArmPositions& positions,
-                         ArmControlPhase phase, MonitorState* monitor = nullptr,
+                         ArmControlPhase phase, float weight = 1.f,
+                         MonitorState* monitor = nullptr,
                          std::mutex* monitor_mutex = nullptr)
 {
-    set_arm_positions(command, positions, phase);
+    set_arm_positions(command, positions, phase, weight);
     if (monitor && monitor_mutex)
     {
         std::lock_guard<std::mutex> lock(*monitor_mutex);
@@ -937,11 +950,12 @@ void write_arm_positions(unitree::robot::ChannelPublisher<LowCmd>& publisher,
     }
 }
 
-void write_arm_release(unitree::robot::ChannelPublisher<LowCmd>& publisher, LowCmd& command)
+void write_arm_weight(unitree::robot::ChannelPublisher<LowCmd>& publisher, LowCmd& command,
+                      float weight)
 {
-    command.motor_cmd().at(kArmWeightIndex).q(0.f);
+    command.motor_cmd().at(kArmWeightIndex).q(std::clamp(weight, 0.f, 1.f));
     if (!publisher.Write(command))
-        throw std::runtime_error("rt/arm_sdk release publish failed");
+        throw std::runtime_error("rt/arm_sdk weight publish failed");
 }
 
 // 输入 LowState，返回解码后的遥控器、关节状态及接收时刻快照。
@@ -1252,6 +1266,19 @@ int run_self_test()
     if (command.motor_cmd().at(kArmWeightIndex).q() != 0.f)
     {
         std::cerr << "Arm release weight test failed" << std::endl;
+        return 1;
+    }
+    float release_weight = 1.f;
+    float engage_weight = 0.f;
+    const auto weight_steps = static_cast<int>(kArmWeightTransitionDuration / kArmControlDt);
+    for (int step = 0; step < weight_steps; ++step)
+    {
+        release_weight = step_arm_weight(release_weight, false);
+        engage_weight = step_arm_weight(engage_weight, true);
+    }
+    if (release_weight != 0.f || engage_weight != 1.f || weight_steps != 50)
+    {
+        std::cerr << "Arm weight ramp test failed" << std::endl;
         return 1;
     }
     ArmPositions first{};
@@ -1565,6 +1592,7 @@ int main(int argc, char** argv)
             ArmState state = ArmState::Standby;
             std::size_t frame = 0;
             ArmPositions hold_positions = kDefaultArmPose;
+            float arm_weight = 0.f;
             bool standby_release_sent = false;
             std::vector<ArmPositions> performance_frames;
             std::vector<ArmPositions> reset_frames;
@@ -1707,47 +1735,56 @@ int main(int argc, char** argv)
                 if (is_arm_mode_allowed(get_robot_mode()) && snapshot_fresh)
                 {
                     ArmPositions target = snapshot.arm_positions;
+                    if (state == ArmState::Performance && frame >= performance_frames.size())
+                    {
+                        reset_to_default(snapshot.arm_positions);
+                        performance_frames.clear();
+                        set_state_text("resetting after performance", "resetting");
+                    }
                     if (state == ArmState::Performance || state == ArmState::Resetting)
                     {
                         const bool resetting = state == ArmState::Resetting;
                         const auto count = resetting ? reset_frames.size() : performance_frames.size();
                         if (frame >= count)
                         {
-                            if (resetting)
-                            {
-                                hold_positions = kDefaultArmPose;
-                            }
+                            hold_positions = kDefaultArmPose;
                             state = ArmState::Standby;
                             frame = 0;
                             standby_release_sent = false;
                             performance_frames.clear();
                             reset_frames.clear();
                             set_state_text("standby", "idle");
-                            target = hold_positions;
                         }
                         else
                         {
                             target = resetting ? reset_frames[frame] : performance_frames[frame];
+                            const bool weight_was_ramping = arm_weight < 1.f;
+                            arm_weight = step_arm_weight(arm_weight, true);
                             {
                                 std::lock_guard<std::mutex> lock(monitor_mutex);
                                 monitor_state.motion_frame = frame + 1;
                                 monitor_state.motion_status = resetting ? "resetting" : "playback";
                             }
-                            ++frame;
+                            if (!weight_was_ramping) ++frame;
                         }
                     }
                     else if (state == ArmState::Stopped || state == ArmState::ResetStopped)
+                    {
                         target = hold_positions;
+                        if (arm_weight < 1.f)
+                            arm_weight = step_arm_weight(arm_weight, true);
+                    }
 
                     if (state == ArmState::Standby && !standby_release_sent)
                     {
                         try
                         {
-                            write_arm_release(arm_publisher, command);
-                            standby_release_sent = true;
+                            arm_weight = step_arm_weight(arm_weight, false);
+                            write_arm_weight(arm_publisher, command, arm_weight);
+                            standby_release_sent = arm_weight == 0.f;
                             std::lock_guard<std::mutex> lock(monitor_mutex);
-                            monitor_state.waist_control_active = false;
-                            monitor_state.waist_phase = "inactive";
+                            monitor_state.waist_control_active = arm_weight > 0.f;
+                            monitor_state.waist_phase = arm_weight > 0.f ? "releasing" : "inactive";
                         }
                         catch (const std::exception& error)
                         {
@@ -1759,7 +1796,7 @@ int main(int argc, char** argv)
                         try
                         {
                             write_arm_positions(arm_publisher, command, target, ArmControlPhase::Motion,
-                                                &monitor_state, &monitor_mutex);
+                                                arm_weight, &monitor_state, &monitor_mutex);
                         }
                         catch (const std::exception& error)
                         {
