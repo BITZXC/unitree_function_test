@@ -1,143 +1,88 @@
-# G1 遥控器信号监视器指令集
+# Unitree G1 功能测试工具
 
-## 功能与安全边界
+## 目录
 
-`remote_control` 通过 DDS 订阅 `rt/lowstate`，解码 G1 遥控器并显示实时仪表页面。仅保留 F1+B（语音播放并使灯带闪烁）与 F1+START（手臂动作）两个组合键。程序不发布运动模式切换指令。
+- [一、核心功能](#core-function)
+- [二、工程结构](#project-structure)
+- [三、本地部署及测试](#local-build-test)
+- [四、机器人部署](#robot-deployment)
+- [五、使用](#usage)
+   - [机械臂状态机与按键](#arm-fsm)
+   - [播放过渡与复位目标](#arm-transition)
+- [六、常见问题及解决办法](#troubleshooting)
 
-运行配置位于 `remote_control.conf`，构建时复制到可执行文件同目录。编辑配置即可调整网卡、音量、输入方式和音频/轨迹路径，无需重新编译。相对资源路径从配置文件目录开始向父目录查找，适用于构建目录中的配置副本。键盘模式只响应键盘命令，`b` 启停播报、`s` 启动动作或请求保持当前位置、`q` 退出。
+<a id="core-function"></a>
+## 一、核心功能
 
-程序每 200 毫秒更新共享监控状态，默认写入 `/tmp/g1_remote_control_status.json`。JSON 包含进程心跳、音频和动作状态/进度/剩余时间，以及腰部 Yaw、Roll、Pitch 当前下发的 Kp/Kd；文件通过临时文件加重命名更新。PC2 可同时运行 `unitree_g1_visualizer_pc2`，由可视化服务读取该文件。两项目的部署目录可以不同。状态文件位置可由 `monitor_status_path` 或环境变量 `G1_REMOTE_CONTROL_STATUS_PATH` 指定；若修改，应让可视化服务的 `--remote-status` 使用相同的绝对路径。
+`remote_control` 是主要程序，通过 Unitree SDK2 和 DDS 读取遥控器、机器人关节状态及当前 FSM，并提供以下操作：
 
-默认动作配置为 `trajectories/trajectory_v5.csv`，通过 `remote_control.conf` 的 `trajectory_path` 可切换轨迹。V5 示例由动作编排器项目导出，播放约 30.62 秒。CSV 时间从零开始，目标采样周期为 20 ms；为兼容导出器的尾帧时间舍入，时间戳允许与 20 ms 栅格相差不超过 1 ms。播放按控制周期逐帧进行，不需要另传轨迹时长。
+- F1+B 启动或停止 WAV 播报，同时控制 RGB 灯带效果。
+- F1+START 操作手臂轨迹状态机，支持表演、暂停、续播和复位。
+- F1+F2 在待机或停止状态下启动复位。
+- START+UP/DOWN 在任何状态下每次调整目标音量 10，范围为 0–100。主循环每 500 ms 读取机器人音量，只有与目标值不同时才调用 `SetVolume()`，播报过程中也由主循环同步。
+- 终端监控页显示机器人当前音量和程序目标音量，便于查看同步状态。
+- 定期写出 JSON 监控状态，供本地程序或可视化工具读取。
 
-官方遥控器数据结构说明，`wireless_remote` 是 40 字节数据，按键位于前 4 字节，后续字段依次为 `lx`、`rx`、`ry`、`L2`、`ly`。摇杆数值范围为 -1.0 到 1.0。程序使用 SDK 的 `REMOTE_DATA_RX` 类型解码该结构。
+另外提供 `remote_control_test` 灯光测试程序和 `remote_control_audio` 单独播报程序。它们是独立程序，按键和功能与 `remote_control` 不同。
 
-## 文件结构
+<a id="project-structure"></a>
+## 二、工程结构
 
 ```text
 unitree_function_test/
 ├── CMakeLists.txt
 ├── config/
-│   ├── laptop.cmake
-│   └── pc2.cmake
-├── result/
-│   └── trajectory_<timestamp>/
-├── scripts/
-│   └── plot_wave_preview.py
+│   ├── laptop.cmake          # 笔记本 SDK 路径
+│   └── pc2.cmake             # PC2 SDK 路径
+├── remote_control.conf       # 主程序运行配置
 ├── src/
-│   ├── remote_control.cpp
+│   ├── remote_control.cpp    # 主程序
 │   ├── remote_control_test.cpp
-│   └── remote_control_audio.cpp
-├── trajectories/
-│   ├── right_hand_wave_v3.csv
-│   ├── right_hand_wave_v4.csv
-│   └── trajectory_v5.csv
-└── 指令集.md
+│   ├── remote_control_audio.cpp
+│   └── 其他历史实验源码
+├── trajectories/             # 17 关节轨迹 CSV
+├── voice/                    # WAV 播报文件
+├── scripts/                  # 轨迹预览及分析脚本
+├── build-laptop/             # 笔记本本机编译目录
+├── build-pc2/                # PC2 本机编译目录
+├── result/、results/         # 离线测试输出及历史结果
+└── readme.md
 ```
 
-笔记本配置指向 `/home/zxc/unitree_sdk2`。PC2 配置指向 `/home/unitree/WBC/uni_deploy/unitree_sdk2`。CMake 会自动识别 SDK 是仓库形式（头文件在 `source/include`）还是已安装形式（头文件直接在 `include`），并根据当前机器架构选择 SDK 库目录。
+笔记本默认 SDK 路径为 `/home/zxc/unitree_sdk2`，PC2 默认 SDK 路径为 `/home/unitree/WBC/uni_deploy/unitree_sdk2`。CMake 会根据 SDK 目录布局和当前 CPU 架构选择头文件及库。
 
-## 编译
+<a id="local-build-test"></a>
+## 三、本地部署及测试
 
-先进入功能包目录：
+在笔记本项目目录执行：
 
 ```bash
 cd /home/zxc/unitree_function_test
-```
-
-笔记本上配置并编译：
-
-```bash
 cmake -S . -B build-laptop -C config/laptop.cmake
 cmake --build build-laptop --parallel 2
 ```
 
-PC2 上配置并编译：
-
-```bash
-cd ~/unitree_function_test
-cmake -S . -B build-pc2 -C config/pc2.cmake
-cmake --build build-pc2 --parallel 2
-```
-
-`-C` 用来在 CMake 首次创建构建目录时加载指定配置文件。笔记本和 PC2 使用独立构建目录，避免把一台机器生成的架构相关目标文件拿到另一台机器上运行。若修改配置文件中的 SDK 路径后需要重新配置，可删除对应的 `build-laptop` 或 `build-pc2` 构建目录后重新运行 CMake。
-
-如果 SDK 实际安装位置不同，编辑对应的 `config/*.cmake`，修改 `UNITREE_SDK_ROOT` 为该机器上 SDK2 根目录，再重新配置和编译。
-
-## 通过 Wi-Fi 上传到 PC2 并编译
-
-笔记本和 PC2 连接同一个 Wi-Fi 后，在笔记本上确认 PC2 当前 Wi-Fi 地址。以下命令中的 `<PC2_IP>` 和 `<PC2_USER>` 替换为实际值：
-
-```bash
-ping -c 4 <PC2_IP>
-```
-
-从笔记本将源码、配置、资源和说明同步到 PC2 的 `~/unitree_function_test`。排除笔记本编译目录，避免把 x86 构建产物复制到 ARM64 PC2：
-
-```bash
-rsync -av \
-  --exclude='build/' \
-  --exclude='build-laptop/' \
-  --exclude='build-pc2/' \
-  /home/zxc/unitree_function_test/ \
-  <PC2_USER>@<PC2_IP>:/home/<PC2_USER>/unitree_function_test/
-```
-
-输入 PC2 的 SSH 密码后，登录 PC2 并在 PC2 本机编译。PC2 的 SDK 路径配置在 `config/pc2.cmake`：
-
-```bash
-ssh <PC2_USER>@<PC2_IP>
-cd ~/unitree_function_test
-cmake -S . -B build-pc2 -C config/pc2.cmake
-cmake --build build-pc2 --parallel 2
-```
-
-源码更新后再次同步时，通常只需执行 `rsync` 和 `cmake --build build-pc2 --parallel 2`。如果 CMake 配置文件或 SDK 路径有变化，再重新运行 `cmake -S . -B build-pc2 -C config/pc2.cmake`。
-
-编译完成后在 PC2 运行离线自检：
-
-```bash
-./build-pc2/bin/remote_control --self-test
-```
-
-预期看到 `Remote decoder, joint mapping and wave sequence self-tests passed`。该功能包的可执行程序须在目标设备 PC2 上编译，不能用笔记本的 `build-laptop` 目录替代。
-
-## 离线解码自检
-
-不连接机器人也可以测试按键位和摇杆字段的解码逻辑：
+离线运行全部 CTest：
 
 ```bash
 ctest --test-dir build-laptop --output-on-failure
 ```
 
-在 PC2 上使用 `build-pc2`：
+也可单独运行主程序自检：
 
 ```bash
-cd ~/unitree_function_test/build-pc2
-ctest --output-on-failure
+./build-laptop/bin/remote_control --self-test
 ```
 
-PC2 上也可以直接运行自检程序：
+预览配置文件指定的轨迹，不连接机器人：
 
 ```bash
-cd ~/unitree_function_test
-./build-pc2/bin/remote_control --self-test
+./build-laptop/bin/remote_control --preview-wave
 ```
 
-预期结果为 `100% tests passed`，或直接运行时显示 `Remote decoder, joint mapping and wave sequence self-tests passed`。测试验证 F1+B/F1+START 组合键，不加载运行配置或初始化 DDS。
+`--preview-wave` 会在当前工作目录生成目标角度和角速度 CSV。轨迹 CSV 需要包含 `time_s` 和 17 个关节的 `_deg` 列，时间从 0 开始，以 20 ms 为采样周期，时间戳允许 1 ms 舍入误差。
 
-## 轨迹录入与离线测试
-
-`remote_control` 从配置项 `trajectory_path` 指定的 CSV 读取双臂与腰部 17 个关节。轨迹 CSV 需要包含 `time_s` 和关节角度列，角度单位为度，时间从 0 开始并落在 20 ms 栅格的 1 ms 容差内。轨迹帧数决定播放时长，状态栏会按帧数显示时长。预览和自检只在本机离线运行，不连接或驱动机器人。
-
-把动作编辑器导出的新 CSV 复制到运行程序使用的 V5 文件。结果目录会单独保存本次输入快照，因此下一次更新不会覆盖已有测试记录：
-
-```bash
-cd /home/zxc/unitree_function_test
-cp "/home/zxc/unitree_g1_dance_editor/动作工程/右手挥手30秒V5/trajectory_v5.csv" trajectories/trajectory_v5.csv
-```
-
-创建以时间戳命名的独立测试目录并复制本次输入快照。随后编译、自检、离线预览并生成角度图、角速度图和测试摘要。命令日志也保存在同一目录：
+如果需要生成带曲线图的离线测试结果，可在项目根目录运行：
 
 ```bash
 set -e
@@ -145,165 +90,325 @@ STAMP=$(date +%Y%m%d_%H%M%S_%3N)
 RESULT_DIR="result/trajectory_${STAMP}"
 mkdir -p "$RESULT_DIR"
 cp trajectories/trajectory_v5.csv "$RESULT_DIR/trajectory.csv"
-cmake --build build-laptop --target remote_control --parallel 2
 ./build-laptop/bin/remote_control --self-test > "$RESULT_DIR/self_test.log" 2>&1
 ctest --test-dir build-laptop --output-on-failure > "$RESULT_DIR/ctest.log" 2>&1
 (cd "$RESULT_DIR" && ../../build-laptop/bin/remote_control --preview-wave)
 /usr/bin/python3 scripts/plot_wave_preview.py "$RESULT_DIR"
 ```
 
-测试目录包含输入 `trajectory.csv`、程序导出的 `wave_target_angles_*.csv` 和 `wave_target_angular_velocity_*.csv`、对应 PNG 曲线图、`test_summary.txt`、`self_test.log` 和 `ctest.log`。绘图脚本会校验输入时间戳、导出角度和源轨迹的一致性，并检查导出的角速度与 20 ms 中心差分结果。若轨迹 CSV 不存在、关节列缺失、时间戳不从零开始或偏离 20 ms 栅格超过 1 ms，程序会报错退出。PC2 测试前先把更新后的 `trajectories/` 和 `scripts/` 随源码同步，再将构建目录换成 `build-pc2`，并使用该机可用的 Python 3、NumPy 和 Matplotlib 运行绘图脚本。
+绘图脚本需要 Python 3、NumPy 和 Matplotlib。输出保存在对应的 `result/trajectory_<时间戳>/` 目录。
 
-## 运行
+<a id="robot-deployment"></a>
+## 四、机器人部署
 
-启动前确认连接机器人使用的接口名称和网段。笔记本上可以查询接口和地址：
+### 4.1 网络连接方式
+
+笔记本运行程序时，需要选择笔记本上实际连接 G1 DDS 网络的网卡。PC2 运行程序时，使用 PC2 上连接 G1 的网卡。查看本机接口和地址：
 
 ```bash
 ip -br link
 ip -4 addr
+ip route
 ```
 
-笔记本通过有线直连 G1 时，使用连接机器人的物理网卡，例如：
+**有线连接 G1**
+
+有线连接也需要分别确认并配置笔记本和 PC2 的网卡。下面的 `enp8s0`、`eth0` 和地址来自当前 G1-EDU 部署示例，换电脑或机器人时先用 `ip -br link`、`ip -4 -br addr` 核实实际值。
+
+笔记本将网线接入 G1/PC2 机器人网络后，查出笔记本有线接口并临时启用、配置同网段静态地址：
 
 ```bash
-./build-laptop/bin/remote_control
+ip -br link
+ip -br addr
+sudo ip link set enp8s0 up
+sudo ip addr replace 192.168.123.99/24 dev enp8s0
 ```
 
-笔记本通过与机器人同一 Wi-Fi 网络接收 DDS 时，使用实际连接 Wi-Fi 的接口，例如：
+`192.168.123.99/24` 是笔记本地址示例，必须与机器人网络同网段且没有地址冲突。直连机器人网段不需要设置互联网网关。此配置通常在重启后失效。PC2 侧应确认接 G1 的网卡和地址，例如：
 
 ```bash
-./build-laptop/bin/remote_control
+ip -br link
+ip -4 -br addr
+ip route get 192.168.123.161
 ```
 
-在 PC2 上运行时，参数应填写 PC2 连接 G1 的 DDS 网口名称，例如：
+该部署示例中 PC2 的 G1 网卡为 `eth0`，地址为 `192.168.123.164/24`，G1 地址为 `192.168.123.161`。运行主程序的机器要把 `remote_control.conf` 中的 `network_interface` 设为该机器自己的 DDS 网卡名。程序跑在 PC2 上时通常是 `eth0`；程序跑在笔记本上时则应使用笔记本接口，例如 `enp8s0`。
 
-```bash
-./build-pc2/bin/remote_control
-```
-
-独立播放完整年会介绍音频，不读取遥控器，也不控制灯光：
-
-```bash
-./build-pc2/bin/remote_control_audio eth0
-```
-
-程序默认读取可执行文件相对路径下的 `voice/京能数产_年会机器人介绍.wav`，设置音量为 20%，把完整 PCM 数据作为一条音频流发送，等待完整时长后调用 `PlayStop` 并退出。也可以显式指定 WAV 文件：
-
-```bash
-./build-pc2/bin/remote_control_audio eth0 /home/unitree/unitree_function_test/voice/京能数产_年会机器人介绍.wav
-```
-
-该程序会实际让机器人播报，运行前确认机器人处于可安全播报的状态。离线检查 WAV 格式但不连接 DDS：
-
-```bash
-./build-pc2/bin/remote_control_audio --self-test
-```
-
-只测试灯光按键的精简程序使用独立可执行文件，不包含语音功能：
-
-```bash
-./build-pc2/bin/remote_control_test eth0
-```
-
-同时按下 F1+A 切换为黄色，再松开并按一次 F1+A 熄灭灯带。
-
-运行程序时可在第二个终端或 SSH 会话中使用 `./ps`（或 `ps`、`pgrep -af remote_control`）查看进程。退出程序按 `Ctrl+C`。
-
-上述接口名仅为本机示例。运行中按 `Ctrl+C` 退出。程序每 100 毫秒更新页面，显示 DDS 状态、tick、模式号、数据新鲜度、当前按下的按键、摇杆位置和灯光状态。网页还会显示 `remote_control` 进程、语音与动作名称及进度、剩余时间和腰部三个关节的 Kp/Kd。
-
-### F1+B 播报与灯带闪烁
-
-F1+B 按下沿启停配置文件指定的 WAV 播报。播报期间 RGB 灯带按红、绿、蓝循环，结束后恢复黄色。按住组合键不会重复触发，松开后再次按下可请求停止。
-
-### 精简灯光测试程序
-
-`remote_control_test` 是独立的灯光测试程序，仍单独响应 F1+A。它不属于 `remote_control` 的两个保留组合键。
-
-离线测试按键识别，不连接机器人：
-
-```bash
-./build-pc2/bin/remote_control_test --self-test
-```
-
-在笔记本上运行时，将命令路径改为 `./build-laptop/bin/remote_control_test` 并传入连接 DDS 的接口名。运行真机程序会实际改变 G1 RGB 灯带。
-
-### F1+B 语音播报
-
-同时按下 F1 和 B 开始播放 `voice/京能数产_年会机器人介绍.wav`，播报期间灯带由独立灯光线程循环红、绿、蓝，播报结束后恢复为黄色。播报过程中再次按 F1+B 会请求停止。音频 WAV 必须随项目同步到 PC2 的 `voice/` 目录。语音播放线程负责 `SetVolume`、`PlayStream` 和 `PlayStop`，灯光线程单独调用 `LedControl`。
-
-`remote_control` 仅由 F1+B 控制该播报，播报期间再次按下请求停止。
-
-拆分线程可以消除程序内共享同一 RPC 客户端造成的调用阻塞。如果机器人端音频灯光服务本身对并发 API 做串行处理，灯光效果仍可能影响播放，此时需检查 `vui_service` 版本和机器人服务日志。
-
-## 状态显示
-
-- `LIVE` 表示近期收到 `rt/lowstate`。
-- `WAITING / STALE` 表示尚未收到状态，或最近状态超过约 1.5 秒。
-- `Remote data: all 40 bytes are zero` 表示低层状态中的遥控器原始字段当前全零，可能是遥控器未连接或该固件未提供遥控器数据。
-- `[R1]`、`[A]` 等标签表示相应按键位当前为按下。
-- `LX`、`LY`、`RX`、`RY` 显示摇杆轴值和方向指示。
-
-## 常见问题
-
-### SDK 头文件或库找不到
-
-检查配置文件中的 `UNITREE_SDK_ROOT`，并确认 SDK 包含 G1 的 `unitree/idl/hg/LowState_.hpp`、`libunitree_sdk2.a` 及 Cyclone DDS 库。笔记本与 PC2 的 SDK 路径分别配置，不能假设两边目录相同。
-
-### `does not match an available interface`
-
-配置文件中的接口名与当前系统接口不匹配。使用 `ip -br link` 查询实际名称，再修改 `network_interface`。若 SDK 运行环境设置了 `CYCLONEDDS_URI`，检查其中选择的网卡是否和配置一致。
-
-### 程序启动但显示 `WAITING / STALE`
-
-先确认对应网卡已启用并有到 G1 所在网络的地址，然后检查机器人可达性和 DDS 流量：
+从笔记本验证接口和路由：
 
 ```bash
 ip -4 addr show dev enp8s0
 ip route get 192.168.123.161
+ip route get 192.168.123.164
 ping -I enp8s0 -c 4 192.168.123.161
-sudo tcpdump -ni enp8s0 'udp portrange 7400-7600'
+ping -I enp8s0 -c 4 192.168.123.164
 ```
 
-将示例中的 `enp8s0` 和机器人 IP 替换成实际值。能 ping 通只证明 IP 连通，不单独证明 DDS 订阅成功。确认 DDS 组播包、网卡选择、domain ID（程序使用 0）和机器人发布的 topic。
+两条 `ip route get` 结果应显示通过笔记本有线接口发出。若 PC2 收不到 G1 数据，在 PC2 检查 `ip route get 192.168.123.161` 和 `ping -I eth0 -c 4 192.168.123.161`，再用 `sudo tcpdump -ni eth0 'udp portrange 7400-7600'` 查看 DDS UDP 流量。
 
-### 动态库加载失败
+**无线连接**
 
-CMake 为目标设置了 SDK DDS 库的运行时搜索路径。若仍报告找不到共享库，检查 `thirdparty/lib/<架构>/` 下是否有 `libddsc.so`、`libddscxx.so`，并确认构建目录对应当前运行机器架构。
+让笔记本或 PC2 与 G1/PC2 接入可互通的 Wi-Fi 网络，然后用 `ip -4 addr` 找到无线接口。两端在同一 Wi-Fi 名称下也不一定能互通，需确认热点没有启用客户端隔离，且 DDS 组播流量可达。
 
-## 数据来源
+**查询 Wi-Fi 中 PC2 的 IP**
 
-- Unitree G1 开发文档“遥控器数据结构”：https://support.unitree.com/home/zh/G1_developer/remote_control_data
-- Unitree G1 开发文档“音频灯光服务接口”：https://doc-cdn.unitree.com/11/731/zh/11_731_zh
-- SDK 中的 `unitree/dds_wrapper/common/unitree_joystick.hpp` 定义 `REMOTE_DATA_RX`。
+先查看笔记本自己的无线地址和网段：
 
-## 数据要求
-- 声音数据要求
-┌────────┬────────────┐
-│ 项目   │ 要求       │
-├────────┼────────────┤
-│ 容器   │ WAV        │
-├────────┼────────────┤
-│ 编码   │ 未压缩 PCM │
-├────────┼────────────┤ 
-│ 采样率 │ 16 kHz     │
-├────────┼────────────┤
-│ 声道   │ 单声道     │
-├────────┼────────────┤
-│ 位深   │ 16 bit     │
-└────────┴────────────┘  
-- 轨迹数据要求
-采样率20ms
+```bash
+ip -4 addr show dev wlp0s20f3
+```
 
-## wifi热点ip 变更如何查询
-在 Linux 上扫描同一局域网设备：
+把 `wlp0s20f3` 替换成实际无线接口。如果地址是 `10.23.179.108/24`，可扫描该网段：
 
-1. 查看无线网卡 IP 和网段：
+```bash
+nmap -sn 10.23.179.0/24
+```
 
-   ip -4 addr show dev wlp0s20f3
+若未安装 Nmap，可查看 Wi-Fi 路由器或热点的 DHCP 客户端列表。主机发现扫描可能漏掉不响应探测的设备。查到 PC2 地址后，可测试 SSH：
 
-   例如 10.23.179.108/24 表示所在网段是 10.23.179.0/24。
-2. 用 Nmap 做主机发现：
+```bash
+ping -c 4 <PC2_IP>
+ssh unitree@<PC2_IP>
+```
 
-   nmap -sn 10.23.179.0/24
-3. 若远程桌面能上去，可视化上不去。可能是因为开了vpn
--sn 只探测哪些设备在线，不扫描端口。扫描结果可能漏掉不响应探测的设备，热点或路由器的 DHCP 客户端列表通常更完整。
+### 4.2 远程登录 PC2
+
+本项目所参考的网络教程把远程访问定义为 SSH 命令行登录。走有线网络时，笔记本有线接口按 4.1 配置后连接 PC2 示例地址：
+
+```bash
+ssh unitree@192.168.123.164
+```
+
+首次连接时核对主机指纹，再输入 PC2 现场登录密码。若地址与示例不同，以 PC2 的 `ip -4 -br addr` 查询结果为准。
+
+走 Wi-Fi 时，PC2 和笔记本需接入同一可互通网络。在 PC2 上查 Wi-Fi 接口与地址：
+
+```bash
+nmcli device status
+ip -4 addr
+```
+
+把查到的 PC2 Wi-Fi 地址用于 `ssh unitree@<PC2_WIFI_IP>`。如果要访问图形桌面，需要 PC2 另行安装并启用相应远程桌面服务；SSH 本身只提供命令行终端。若项目网页监控已部署，则在浏览器中访问 `http://<PC2_WIFI_IP>:4174`，该服务与 SSH 是两种不同用途。
+
+### 4.3 上传源码
+
+从笔记本项目目录把源码、配置、轨迹、音频和脚本同步到 PC2 的 `/home/unitree/unitree_function_test`。排除笔记本构建产物，避免把 x86 可执行文件复制到 ARM64 PC2：
+
+```bash
+cd /home/zxc/unitree_function_test
+rsync -av --delete \
+  --exclude='.git/' \
+  --exclude='build/' \
+  --exclude='build-laptop/' \
+  --exclude='build-pc2/' \
+  ./ unitree@172.16.142.78:/home/unitree/unitree_function_test/
+```
+
+首次同步和更新源码都可以使用此命令。它不会删除目标端额外文件。
+
+### 4.4 在 PC2 编译
+
+通过 SSH 或远程桌面终端登录 PC2 后执行：
+
+```bash
+cd /home/unitree/unitree_function_test
+cmake -S . -B build-pc2 -C config/pc2.cmake
+cmake --build build-pc2 --parallel 2
+ctest --test-dir build-pc2 --output-on-failure
+```
+
+后续只改源码时，重新 `rsync` 后执行 `cmake --build build-pc2 --parallel 2` 即可。若 SDK 安装路径变化，修改 `config/pc2.cmake` 后重新配置。笔记本和 PC2 必须使用各自构建目录。
+
+<a id="usage"></a>
+## 五、使用
+
+### 5.1 配置文件
+
+主程序配置为项目根目录的 `remote_control.conf`：
+
+```ini
+network_interface=eth0
+audio_volume=40
+input_mode=gamepad
+audio_path=voice/京能数产_年会机器人介绍.wav
+trajectory_path=trajectories/trajectory_v5.csv
+monitor_status_path=/tmp/g1_remote_control_status.json
+audio_name=京能数产年会机器人介绍
+motion_name=右手挥手V5
+```
+
+- `network_interface`：运行主程序的电脑上连接 DDS 网络的网卡名。
+- `audio_volume`：启动目标音量，整数 0–100。主循环启动后读取机器人当前音量并同步到目标值。运行时按键调整不会写回配置文件。
+- `input_mode`：`gamepad` 或 `keyboard`。键盘模式目前仅提供 `b` 播报和 `q` 退出，手臂状态机及音量快捷键使用手柄输入。
+- `audio_path`、`trajectory_path`：资源文件路径。相对路径以配置文件目录为起点，并向上查找资源。
+- `monitor_status_path`：状态 JSON 文件位置。相对路径以配置文件目录为基准，环境变量 `G1_REMOTE_CONTROL_STATUS_PATH` 可覆盖此项。
+- `audio_name`、`motion_name`：监控数据中显示的名称，不决定播放或轨迹文件。
+
+程序启动时先读取当前工作目录下的 `remote_control.conf`，不存在时再读取可执行文件旁边的副本。建议从项目根目录启动并修改根目录配置，或用 `--config` 明确指定：
+
+```bash
+./build-pc2/bin/remote_control --config /home/unitree/unitree_function_test/remote_control.conf
+```
+
+CMake 会在配置阶段把根目录配置复制到 `build-*/bin/remote_control.conf`。修改根目录配置后，从项目根目录启动可直接生效，不需要重新编译。
+
+### 5.2 启动指令
+
+笔记本或 PC2 都从项目根目录运行：
+
+```bash
+./build-laptop/bin/remote_control
+```
+
+PC2 对应使用：
+
+```bash
+cd /home/unitree/unitree_function_test
+./build-pc2/bin/remote_control
+```
+
+确保所选 `network_interface` 是运行机器连接 G1 DDS 的接口。按 `Ctrl+C` 退出。
+
+独立灯光测试：
+
+```bash
+./build-pc2/bin/remote_control_test <DDS网卡名>
+```
+
+独立音频测试：
+
+```bash
+./build-pc2/bin/remote_control_audio <DDS网卡名> [WAV路径]
+```
+
+这两个独立程序会实际调用机器人服务。分别支持 `--self-test` 做不连接机器人的离线检查。
+
+### 5.3 手柄按键与状态机
+
+主程序使用以下组合，均按按下沿触发，松开后再次按才会重新触发：
+
+| 按键 | 功能 |
+|---|---|
+| F1+B | 任意机械臂状态下切换播报。播报时再次按下停止，并清空播报计时。播报和机械臂状态互不影响。 |
+| START+UP | 任意状态下将目标音量加 10，最高 100。主循环在下一次音量同步时应用。 |
+| START+DOWN | 任意状态下将目标音量减 10，最低 0。主循环在下一次音量同步时应用。 |
+| F1+START | 根据当前机械臂状态开始表演、暂停、续播或停止复位。 |
+| F1+F2 | 在待机或停止状态下平滑复位到固定默认姿态。 |
+
+按键组合发生冲突时忽略冲突组合。例如同时按 START+UP+DOWN 不调音量；带有 F1 的手臂组合与音量组合不会同时触发。
+
+<a id="arm-fsm"></a>
+#### 机械臂状态机
+
+启动后进入**待机**。按 **F1+START** 开始表演，按 **F1+F2** 单独复位。两组按键都在按下时触发一次，长按不会连续切换。播报和音量调节独立运行。
+
+只有机器人 FSM 为 `4`（锁定站立）、`500`、`501`（常规运控）、`801` 或 `802`（走跑运控）时，程序才允许控制机械臂。**任意状态下，若 FSM 不在此列表、未获取或已过期，程序都会回到待机，清空轨迹进度并停止发布。** 恢复允许的模式后，需要重新按键。
+
+```mermaid
+stateDiagram-v2
+    state "待机" as Standby
+    state "表演" as Performance
+    state "停止" as Stopped
+    state "复位" as Resetting
+    state "复位停止" as ResetStopped
+
+    [*] --> Standby
+    Standby --> Performance : F1+START 开始
+    Performance --> Stopped : F1+START 暂停
+    Stopped --> Performance : F1+START 续播
+    Performance --> Standby : 轨迹结束
+    Standby --> Resetting : F1+F2
+    Stopped --> Resetting : F1+F2
+    Resetting --> ResetStopped : F1+START 暂停
+    ResetStopped --> Resetting : F1+START 继续
+    Resetting --> Standby : 复位结束
+```
+
+| 当前状态 | F1+START | F1+F2 | 每个控制周期的目标 |
+|---|---|---|---|
+| 待机 `Standby` | 开始表演 | 开始复位 | 不发指令，姿态偏差再大也不会自动复位 |
+| 表演 `Performance` | 暂停并记录进度 | 忽略 | 先过渡到所选 CSV 首帧，再逐帧播放 |
+| 停止 `Stopped` | 从保存的进度续播 | 放弃续播，开始复位 | 重复发送暂停时保存的反馈姿态，播放帧号冻结 |
+| 复位 `Resetting` | 暂停复位 | 忽略 | 逐帧过渡到固定默认姿态 |
+| 复位停止 `ResetStopped` | 从保存的姿态重新规划复位 | 忽略 | 重复发送暂停复位时保存的反馈姿态 |
+
+**停止和复位停止仍在控制电机。** 在允许的 FSM 下，程序以 20 ms 为目标周期向 `rt/arm_sdk` 发布指令，四个非待机状态都使用 `ArmControlPhase::Motion`，控制权重为 `1.0`。如果尚未收到 `rt/lowstate` 或反馈超过 250 ms，程序暂停发送和推进帧号。表演和复位完成后均回到待机，停止发布。
+
+> 官方高层运动服务文档对 DDS 上肢接口列出的支持模式有限，未明确确认走跑运控下 `rt/arm_sdk` 的兼容性。启用该模式前需在受控条件下验证具体机器人、固件和 SDK 组合。
+
+<a id="arm-transition"></a>
+#### 播放过渡与复位目标
+
+**开始表演**时，程序从当前反馈姿态平滑移动到所选 CSV 的第一帧。**单独复位**时，目标固定为 `/home/zxc/Downloads/yy/右手挥手30秒V6/trajectory.csv` 的首帧，读取后保存在 [remote_control.cpp](src/remote_control.cpp) 的 `kDefaultArmPose` 中。程序运行时不依赖该文件路径，更换播放文件不会改变复位目标，复位完成后也不会自动开始表演。
+
+| 部位 | 关节顺序 | 默认角度（°） |
+|---|---|---|
+| 左臂 | 肩 Pitch、Roll、Yaw，肘，腕 Roll、Pitch、Yaw | `17, 12, 0, 56, 10, 0, 0` |
+| 右臂 | 肩 Pitch、Roll、Yaw，肘，腕 Roll、Pitch、Yaw | `17, -12, 0, 56, -10, 0, 0` |
+| 腰部 | Yaw、Roll、Pitch | `0, 0, -2` |
+
+**17 个关节共用一段过渡时间。** 程序取所有关节中最大的绝对角差 `D`（弧度），按峰值目标速度上限 `0.5 rad/s` 和最短时长 2 秒计算周期数。转角小的关节走得慢，所有关节的目标角度在同一帧到达终点。
+
+```text
+N = ceil(max(2.0, 1.875 × D / 0.5) / 0.02)
+t = 当前过渡帧号 / N
+s = 10t³ - 15t⁴ + 6t⁵
+关节目标角 = 起始角 + (终点角 - 起始角) × s
+```
+
+五次多项式让过渡段起点和终点的目标速度、加速度都为零，`1.875` 是这条进度曲线的最大斜率。
+
+例如最大角差为 1 rad，计算得到 188 个周期，按 20 ms 计约 3.76 秒。第 0 帧发送起始姿态，第 94 帧每个关节走完各自目标位移的一半，第 188 帧发送 CSV 首帧，第 189 帧发送 CSV 第二帧。**程序按帧号切换到轨迹播放，没有逐关节等待实测角度到位的步骤。** 暂停或反馈中断会延长实际耗时。
+
+### 5.4 监控状态
+
+默认每 200 ms 更新 `/tmp/g1_remote_control_status.json`，包含进程心跳、播报/动作状态和进度，以及腰部关节控制参数。可视化程序若读取此文件，应使用相同的绝对路径。程序不会自动启动可视化服务。
+
+<a id="troubleshooting"></a>
+## 六、常见问题及解决办法
+
+### `does not match an available interface`
+
+`network_interface` 与当前系统网卡名不匹配。用 `ip -br link` 查看接口名，更新 `remote_control.conf`。确认该接口已连接到 G1 DDS 网络。
+
+### 程序启动后一直 WAITING / STALE
+
+检查接口地址和路由：
+
+```bash
+ip -4 addr show dev <网卡名>
+ip route
+```
+
+确认 PC 与机器人网络可达，再检查 DDS 流量。G1 相关网络示例：
+
+```bash
+ping -I <网卡名> -c 4 <机器人IP>
+sudo tcpdump -ni <网卡名> 'udp portrange 7400-7600'
+```
+
+Ping 通只表示 IP 可达，不代表 DDS topic 订阅成功。还需确认网卡选择、组播可达性、domain ID（程序使用 0）和机器人是否发布相关 topic。Wi-Fi 客户端隔离或 VPN 路由也可能造成问题。
+
+### 远程桌面连不上，但 SSH 或 Ping 可用
+
+检查 PC2 远程桌面服务是否启动、PC2 当前 IP 是否变化、防火墙规则和 Wi-Fi 客户端隔离。路由器 DHCP 客户端列表通常比固定记忆 IP 更可靠。SSH 可用不代表远程桌面服务已启用。
+
+### 找不到 SDK 头文件或库
+
+检查 `config/laptop.cmake` 或 `config/pc2.cmake` 中的 `UNITREE_SDK_ROOT`，确认 SDK 包含 `unitree/idl/hg/LowState_.hpp`、`libunitree_sdk2.a` 和 Cyclone DDS 动态库。更新 SDK 路径后重新运行 CMake 配置命令。
+
+### 找不到 WAV 或轨迹文件
+
+检查配置中 `audio_path` 和 `trajectory_path` 是否拼写正确、文件是否已同步到对应目录。相对路径会从配置文件所在目录开始向父目录查找。PC2 上传时确认 rsync 包含 `voice/` 和 `trajectories/`。
+
+### 修改配置后感觉没有生效
+
+程序优先读取当前工作目录中的 `remote_control.conf`，再回退到可执行文件旁的副本。检查实际启动目录，或用 `--config /绝对路径/remote_control.conf` 指定。确认不是改了 `build-pc2` 副本但实际启动时读了项目根目录配置。
+
+### 轨迹加载报时间戳或关节列错误
+
+CSV 必须有 `time_s` 和 17 个关节的角度列，角度单位为度。时间从 0 开始，采样周期为 20 ms，允许 1 ms 的时间戳舍入误差。用 `remote_control --preview-wave` 在本机离线检查轨迹。
+
+### 走跑模式下手臂控制是否保证兼容
+
+程序白名单接受 FSM `801/802`，这只表示客户端允许发送 `rt/arm_sdk`。官方接口文档没有明确确认走跑模式下的兼容和安全性，需结合机器人版本及实际测试结果评估。

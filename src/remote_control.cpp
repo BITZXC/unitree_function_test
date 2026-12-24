@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -61,6 +62,17 @@ constexpr double kRadiansPerDegree = 0.017453292519943295;
 constexpr double kResetMaxSpeed = 0.5;
 constexpr auto kModeStateMaxAge = std::chrono::milliseconds(250);
 using ArmPositions = std::array<float, kArmJointIndices.size()>;
+// /home/zxc/Downloads/yy/右手挥手30秒V6/trajectory.csv 首帧，按 kArmJointIndices 排列。
+constexpr ArmPositions kDefaultArmPose = [] {
+    constexpr std::array<double, kArmJointIndices.size()> degrees = {
+        17, 12, 0, 56, 10, 0, 0,
+        17, -12, 0, 56, -10, 0, 0,
+        0, 0, -2};
+    ArmPositions pose{};
+    for (std::size_t i = 0; i < pose.size(); ++i)
+        pose[i] = static_cast<float>(degrees[i] * kRadiansPerDegree);
+    return pose;
+}();
 constexpr std::array<const char*, kArmJointIndices.size()> kArmJointNames = {
     "left_shoulder_pitch_joint", "left_shoulder_roll_joint", "left_shoulder_yaw_joint",
     "left_elbow_joint", "left_wrist_roll_joint", "left_wrist_pitch_joint", "left_wrist_yaw_joint",
@@ -135,6 +147,9 @@ struct WorkerThreads
 constexpr uint16_t kF1Mask = 1u << 6;
 constexpr uint16_t kStartMask = 1u << 2;
 constexpr uint16_t kBMask = 1u << 9;
+constexpr uint16_t kF2Mask = 1u << 7;
+constexpr uint16_t kUpMask = 1u << 12;
+constexpr uint16_t kDownMask = 1u << 14;
 constexpr auto kMinimumLedCallInterval = std::chrono::milliseconds(250);
 constexpr char kAnnouncementApp[] = "annual_meeting_intro";
 constexpr size_t kAudioChunkSize = 96000;
@@ -164,6 +179,7 @@ struct MonitorState
     double audio_remaining = 0.0;
     std::string motion_status = "idle";
     std::chrono::steady_clock::time_point motion_started{};
+    double motion_elapsed = 0.0;
     std::size_t motion_frame = 0;
     std::size_t motion_total_frames = 0;
     double motion_duration = 0.0;
@@ -171,6 +187,13 @@ struct MonitorState
     std::array<float, 3> waist_kd{};
     std::string waist_phase = "inactive";
     bool waist_control_active = false;
+};
+
+enum class ArmState { Standby, Performance, Stopped, Resetting, ResetStopped };
+
+struct ArmEvent
+{
+    RemoteSnapshot snapshot;
 };
 
 std::string json_escape(const std::string& value)
@@ -227,8 +250,9 @@ void write_monitor_status(const std::filesystem::path& path, const std::string& 
         ? std::max(0.0, state.audio_duration - audio_elapsed)
         : state.audio_remaining;
     const double motion_elapsed = state.motion_started.time_since_epoch().count() == 0
-        ? 0.0
-        : std::max(0.0, std::chrono::duration<double>(now - state.motion_started).count());
+        ? state.motion_elapsed
+        : state.motion_elapsed +
+              std::max(0.0, std::chrono::duration<double>(now - state.motion_started).count());
     const double motion_remaining = state.motion_status == "resetting" ||
                                     state.motion_status == "playback" ||
                                     state.motion_status == "returning"
@@ -377,6 +401,23 @@ bool is_f1_start_pressed(uint16_t buttons)
     return (buttons & (kF1Mask | kStartMask)) == (kF1Mask | kStartMask);
 }
 
+bool is_f1_f2_pressed(uint16_t buttons)
+{
+    return (buttons & (kF1Mask | kF2Mask)) == (kF1Mask | kF2Mask);
+}
+
+bool is_volume_up_pressed(uint16_t buttons)
+{
+    return (buttons & (kStartMask | kUpMask)) == (kStartMask | kUpMask) &&
+           (buttons & (kF1Mask | kBMask | kF2Mask | kDownMask)) == 0;
+}
+
+bool is_volume_down_pressed(uint16_t buttons)
+{
+    return (buttons & (kStartMask | kDownMask)) == (kStartMask | kDownMask) &&
+           (buttons & (kF1Mask | kBMask | kF2Mask | kUpMask)) == 0;
+}
+
 // 输入机器人 FSM 编号，返回手臂动作允许的模式判定。
 bool is_supported_arm_fsm(uint32_t fsm_id)
 {
@@ -414,6 +455,16 @@ bool is_arm_mode_allowed(const RobotModeSnapshot& mode,
                          std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now())
 {
     return is_fsm_state_fresh(mode, now) && is_supported_arm_fsm(mode.fsm_id);
+}
+
+bool can_start_arm_reset(ArmState state, const RobotModeSnapshot& mode,
+                         const RemoteSnapshot& snapshot, std::chrono::steady_clock::time_point now)
+{
+    return (state == ArmState::Standby || state == ArmState::Stopped) &&
+           is_arm_mode_allowed(mode, now) && snapshot.received_at.time_since_epoch().count() != 0 &&
+           now >= snapshot.received_at && now - snapshot.received_at <= kModeStateMaxAge &&
+           std::all_of(snapshot.arm_positions.begin(), snapshot.arm_positions.end(),
+                       [](float angle) { return std::isfinite(angle); });
 }
 
 // 输入 DDS 与 RPC 模式快照，返回较新且有效的数据源快照。
@@ -523,7 +574,8 @@ bool load_pcm_wave(const std::string& path, std::vector<uint8_t>& pcm,
 void run_announcement(unitree::robot::g1::AudioClient& client, const std::string& announcement_path,
                       const char* app_name, const char* trigger_name,
                       const std::atomic<bool>& stop_requested,
-                      std::string& status, std::mutex& status_mutex, int audio_volume,
+                      std::string& status, std::mutex& status_mutex,
+                      const std::atomic<int>& audio_volume,
                       MonitorState& monitor, std::mutex& monitor_mutex)
 {
     const auto set_audio_monitor = [&](const std::string& value) {
@@ -537,6 +589,13 @@ void run_announcement(unitree::robot::g1::AudioClient& client, const std::string
         if (value == "finished") monitor.audio_elapsed = monitor.audio_duration;
         monitor.audio_status = value;
         monitor.audio_remaining = std::max(0.0, monitor.audio_duration - monitor.audio_elapsed);
+        if (value == "stopped")
+        {
+            monitor.audio_started = {};
+            monitor.audio_duration = 0.0;
+            monitor.audio_elapsed = 0.0;
+            monitor.audio_remaining = 0.0;
+        }
     };
     int32_t sample_rate = 0;
     int8_t channels = 0;
@@ -550,15 +609,7 @@ void run_announcement(unitree::robot::g1::AudioClient& client, const std::string
         return;
     }
 
-    const int32_t volume_result = client.SetVolume(audio_volume);
-    if (volume_result != 0)
-    {
-        const std::string error = "SetVolume failed, code=" + std::to_string(volume_result);
-        { std::lock_guard<std::mutex> lock(status_mutex); status = error; }
-        set_audio_monitor("error");
-        std::cerr << error << std::endl;
-        return;
-    }
+    const int playback_volume = audio_volume.load();
 
     const std::string stream_id = std::to_string(
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -579,7 +630,7 @@ void run_announcement(unitree::robot::g1::AudioClient& client, const std::string
         monitor.audio_status = "playing";
     }
     { std::lock_guard<std::mutex> lock(status_mutex);
-      status = std::string(trigger_name) + " playing at " + std::to_string(audio_volume) + "%"; }
+      status = std::string(trigger_name) + " playing at " + std::to_string(playback_volume) + "%"; }
 
     while (offset < pcm.size() && g_running.load() && !stop_requested.load())
     {
@@ -738,6 +789,19 @@ std::vector<MotionSample> make_wave_sequence(const std::vector<ArmPositions>& wa
     return samples;
 }
 
+std::vector<ArmPositions> make_reset_frames(const ArmPositions& start)
+{
+    const auto samples = make_wave_sequence({kDefaultArmPose}, start);
+    std::vector<ArmPositions> frames;
+    for (const auto& sample : samples)
+    {
+        frames.push_back(sample.positions);
+        // 过渡终点在通用序列中标为 Playback，复位也需要发送这一帧。
+        if (sample.stage == MotionStage::Playback) break;
+    }
+    return frames;
+}
+
 // 返回本地时间加毫秒组成的文件名时间戳。
 std::string run_timestamp()
 {
@@ -862,116 +926,6 @@ void write_arm_positions(unitree::robot::ChannelPublisher<LowCmd>& publisher,
     }
 }
 
-// 按轨迹控制手臂并记录反馈；输入回调提供最新状态、模式许可和中止请求。
-void run_arm_motion(unitree::robot::ChannelPublisher<LowCmd>& publisher,
-                    LowCmd& command, const std::vector<ArmPositions>& wave,
-                    const ArmPositions& start_positions,
-                    const std::function<RemoteSnapshot()>& read_snapshot,
-                    const std::function<bool()>& mode_allowed,
-                    const std::atomic<bool>& stop_requested,
-                    std::string& status, std::mutex& status_mutex,
-                    MonitorState& monitor, std::mutex& monitor_mutex)
-{
-    const auto samples = make_wave_sequence(wave, start_positions);
-    {
-        std::lock_guard<std::mutex> lock(monitor_mutex);
-        monitor.motion_started = std::chrono::steady_clock::now();
-        monitor.motion_frame = 0;
-        monitor.motion_total_frames = samples.size();
-        monitor.motion_duration = samples.size() * kArmControlDt;
-        monitor.motion_status = "resetting";
-    }
-    std::ostringstream playback_status;
-    playback_status << "playing V4 (" << std::fixed << std::setprecision(2)
-                    << (wave.size() - 1) * kArmControlDt << " s)";
-    const auto path = "wave_measured_" + run_timestamp() + ".csv";
-    std::ofstream log(path);
-    log.exceptions(std::ios::failbit | std::ios::badbit);
-    log << "time_s,lowstate_tick";
-    write_joint_columns(log, "_deg");
-    write_joint_columns(log, "_deg_s");
-    log << '\n' << std::fixed << std::setprecision(6);
-    const auto started = std::chrono::steady_clock::now();
-    MotionStage previous = MotionStage::Return;
-    for (std::size_t frame = 0; frame < samples.size(); ++frame)
-    {
-        const auto& sample = samples[frame];
-        if (!g_running.load() || stop_requested.load() || !mode_allowed()) break;
-        const auto feedback = read_snapshot();
-        const auto now = std::chrono::steady_clock::now();
-        if (now - feedback.received_at > kModeStateMaxAge)
-            throw std::runtime_error("rt/lowstate is stale");
-        if (!supports_waist_roll_pitch(feedback.mode))
-            throw std::runtime_error("V4 requires the 29-DoF arm and waist joints");
-        if (sample.stage != previous)
-        {
-            std::lock_guard<std::mutex> lock(status_mutex);
-            switch (sample.stage)
-            {
-                case MotionStage::Reset: status = "resetting to V4 first frame"; break;
-                case MotionStage::Playback: status = playback_status.str(); break;
-                case MotionStage::Return: status = "returning to V4 first frame"; break;
-            }
-            previous = sample.stage;
-        }
-        {
-            std::lock_guard<std::mutex> lock(monitor_mutex);
-            monitor.motion_frame = frame + 1;
-            switch (sample.stage)
-            {
-                case MotionStage::Reset: monitor.motion_status = "resetting"; break;
-                case MotionStage::Playback: monitor.motion_status = "playback"; break;
-                case MotionStage::Return: monitor.motion_status = "returning"; break;
-            }
-        }
-        write_arm_positions(publisher, command, sample.positions, ArmControlPhase::Motion,
-                            &monitor, &monitor_mutex);
-        log << std::chrono::duration<double>(feedback.received_at - started).count()
-            << ',' << feedback.tick;
-        write_degree_values(log, feedback.arm_positions);
-        write_degree_values(log, feedback.arm_velocities);
-        log << '\n';
-        std::this_thread::sleep_until(now + kArmControlPeriod);
-    }
-    log.close();
-    {
-        std::lock_guard<std::mutex> lock(monitor_mutex);
-        if (monitor.motion_frame >= monitor.motion_total_frames)
-            monitor.motion_status = "finished";
-        else if (stop_requested.load())
-            monitor.motion_status = "holding";
-        else if (!g_running.load())
-            monitor.motion_status = "stopped";
-        else
-            monitor.motion_status = "stopped";
-    }
-    std::cout << "Measured feedback: " << path << std::endl;
-}
-
-// 平滑降低手臂控制权重，返回释放命令是否全部成功发布。
-bool release_arm_control(unitree::robot::ChannelPublisher<LowCmd>& publisher,
-                         LowCmd& command, const std::atomic<bool>& hold_requested,
-                         const std::function<bool()>& mode_allowed)
-{
-    const float start_weight = command.motor_cmd().at(kArmWeightIndex).q();
-    if (start_weight == 0.f) return true;
-
-    bool published = true;
-    constexpr int release_steps = 100;
-    // Ctrl+C 后也完成权重释放，保留最后一帧关节指令。
-    for (int step = 1; step < release_steps && mode_allowed(); ++step)
-    {
-        if (hold_requested.load() && g_running.load()) return published;
-        const float phase = static_cast<float>(step) / release_steps;
-        command.motor_cmd().at(kArmWeightIndex).q(start_weight * (1.f - phase));
-        published = publisher.Write(command) && published;
-        std::this_thread::sleep_for(kArmControlPeriod);
-    }
-    if (mode_allowed() && hold_requested.load() && g_running.load()) return published;
-    command.motor_cmd().at(kArmWeightIndex).q(0.f);
-    return publisher.Write(command) && published;
-}
-
 // 输入 LowState，返回解码后的遥控器、关节状态及接收时刻快照。
 RemoteSnapshot decode_remote(const LowState& state)
 {
@@ -1035,9 +989,9 @@ void draw_axis(const char* label, float value)
               << value << std::noshowpos << '\n';
 }
 
-// 输入遥控器快照、接收状态和动作状态，刷新终端监视页面。
+// 输入遥控器快照、接收状态、动作状态和音量，刷新终端监视页面。
 void draw_page(const RemoteSnapshot& snapshot, bool received, const std::string& led_status,
-               const std::string& arm_status)
+               const std::string& arm_status, int target_volume, int robot_volume)
 {
     const auto age = received
         ? std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1100,6 +1054,10 @@ void draw_page(const RemoteSnapshot& snapshot, bool received, const std::string&
     if (!any_pressed) std::cout << "(none)";
 
     std::cout << "\n\nRGB LIGHT STRIP\n---------------\n  " << led_status;
+    std::cout << "\n\nAUDIO VOLUME\n------------\n  Robot: ";
+    if (robot_volume < 0) std::cout << "UNKNOWN";
+    else std::cout << robot_volume << "%";
+    std::cout << "    Target: " << target_volume << "%";
     std::cout << "\n\nARM AND WAIST MOTION (F1+START)\n------------------------------\n  " << arm_status;
 
     std::cout << "\n\nJOYSTICKS  (range -1.000 .. +1.000)\n-----------------------------------\n";
@@ -1108,8 +1066,8 @@ void draw_page(const RemoteSnapshot& snapshot, bool received, const std::string&
     draw_axis("RX", snapshot.rx);
     draw_axis("RY", snapshot.ry);
     std::cout << "  L2 trigger: " << std::fixed << std::setprecision(3) << snapshot.l2
-              << "\n\nF1+B starts/stops audio with RGB flashing.\n"
-              << "F1+START in FSM 4, 500, 501, 801, or 802: start, hold position, restart.\n"
+              << "\n\nF1+B toggles audio, START+UP/DOWN changes volume.\n"
+              << "F1+START controls arm performance/pause/resume/reset. F1+F2 resets from standby or stop.\n"
               << "Ctrl+C releases arm control and exits.\n"
               << std::flush;
 }
@@ -1138,6 +1096,11 @@ int run_self_test()
     if (!is_f1_b_pressed(kF1Mask | kBMask) || is_f1_b_pressed(kF1Mask) ||
         !is_f1_start_pressed(kF1Mask | kStartMask) ||
         is_f1_start_pressed(kF1Mask) || is_f1_start_pressed(kStartMask) ||
+        !is_f1_f2_pressed(kF1Mask | kF2Mask) ||
+        !is_volume_up_pressed(kStartMask | kUpMask) ||
+        !is_volume_down_pressed(kStartMask | kDownMask) ||
+        is_volume_up_pressed(kF1Mask | kStartMask | kUpMask) ||
+        is_volume_down_pressed(kStartMask | kUpMask | kDownMask) ||
         !is_rising_edge(true, false) || is_rising_edge(true, true) ||
         is_rising_edge(false, true))
     {
@@ -1169,6 +1132,47 @@ int run_self_test()
     {
         std::cerr << "Arm FSM source selection test failed" << std::endl;
         return 1;
+    }
+    RemoteSnapshot feedback = result;
+    feedback.received_at = now;
+    for (const auto& mode : {fsm_4, fsm_500, fsm_501, fsm_801, fsm_802})
+    {
+        if (!can_start_arm_reset(ArmState::Standby, mode, feedback, now) ||
+            !can_start_arm_reset(ArmState::Stopped, mode, feedback, now) ||
+            can_start_arm_reset(ArmState::Performance, mode, feedback, now) ||
+            can_start_arm_reset(ArmState::Resetting, mode, feedback, now) ||
+            can_start_arm_reset(ArmState::ResetStopped, mode, feedback, now))
+        {
+            std::cerr << "Arm reset state test failed" << std::endl;
+            return 1;
+        }
+    }
+    if (can_start_arm_reset(ArmState::Standby, fsm_1, feedback, now) ||
+        can_start_arm_reset(ArmState::Standby, stale_fsm, feedback, now) ||
+        can_start_arm_reset(ArmState::Standby, no_fsm, feedback, now) ||
+        can_start_arm_reset(ArmState::Standby, fsm_4, RemoteSnapshot{}, now))
+    {
+        std::cerr << "Arm reset guard test failed" << std::endl;
+        return 1;
+    }
+    const auto reset = make_reset_frames(feedback.arm_positions);
+    if (reset.empty() || reset.front() != feedback.arm_positions || reset.back() != kDefaultArmPose)
+    {
+        std::cerr << "Arm reset endpoints test failed" << std::endl;
+        return 1;
+    }
+    constexpr std::array<double, kArmJointIndices.size()> expected_default_degrees = {
+        17, 12, 0, 56, 10, 0, 0,
+        17, -12, 0, 56, -10, 0, 0,
+        0, 0, -2};
+    for (std::size_t joint = 0; joint < expected_default_degrees.size(); ++joint)
+    {
+        if (std::abs(kDefaultArmPose[joint] -
+                     expected_default_degrees[joint] * kRadiansPerDegree) > 1e-6)
+        {
+            std::cerr << "Arm default pose mapping test failed at joint " << joint << std::endl;
+            return 1;
+        }
     }
     for (const uint8_t mode : {2, 5, 11, 13, 15, 18})
     {
@@ -1207,8 +1211,8 @@ int run_self_test()
         const auto& roll = command.motor_cmd().at(kWaistRollIndex);
         const auto& pitch = command.motor_cmd().at(kWaistPitchIndex);
         const bool holding = phase == ArmControlPhase::Hold;
-        if (yaw.kp() != (holding ? 60.f : 100.f) || yaw.kd() != (holding ? 1.5f : 2.f) ||
-            roll.kp() != (holding ? 60.f : 100.f) || roll.kd() != (holding ? 1.5f : 2.f) ||
+        if (yaw.kp() != (holding ? 60.f : 200.f) || yaw.kd() != (holding ? 1.5f : 3.f) ||
+            roll.kp() != (holding ? 60.f : 300.f) || roll.kd() != (holding ? 1.5f : 4.f) ||
             pitch.kp() != roll.kp() || pitch.kd() != roll.kd() ||
             yaw.q() != result.arm_positions[kWaistYawSlot] ||
             roll.q() != result.arm_positions[kWaistRollSlot] ||
@@ -1228,6 +1232,18 @@ int run_self_test()
         samples[101].positions != last || samples.back().positions != first)
     {
         std::cerr << "Wave reset, playback or return test failed" << std::endl;
+        return 1;
+    }
+    first[0] = 1.f;
+    first[1] = 0.5f;
+    const auto synced = make_wave_sequence({first, last}, ArmPositions{});
+    // 1 rad 的最大位移使全部关节共用 ceil(3.75 / 0.02) = 188 个周期。
+    if (synced.size() < 190 || synced[94].positions[0] != 0.5f ||
+        synced[94].positions[1] != 0.25f || synced[187].stage != MotionStage::Reset ||
+        synced[188].stage != MotionStage::Playback || synced[188].positions != first ||
+        synced[189].positions != last)
+    {
+        std::cerr << "Synchronized playback transition test failed" << std::endl;
         return 1;
     }
     std::cout << "Remote decoder, joint mapping and wave sequence self-tests passed" << std::endl;
@@ -1283,6 +1299,9 @@ int main(int argc, char** argv)
         unitree::robot::g1::AudioClient audio_client;
         audio_client.Init();
         audio_client.SetTimeout(10.0f);
+        unitree::robot::g1::AudioClient volume_client;
+        volume_client.Init();
+        volume_client.SetTimeout(0.5f);
         unitree::robot::g1::AudioClient led_client;
         led_client.Init();
         led_client.SetTimeout(10.0f);
@@ -1295,14 +1314,12 @@ int main(int argc, char** argv)
         std::mutex monitor_mutex;
         unitree::robot::ChannelPublisher<LowCmd> arm_publisher("rt/arm_sdk");
         arm_publisher.InitChannel();
-        std::string arm_status = "idle";
+        std::string arm_status = "standby";
         std::mutex arm_status_mutex;
-        // The arm status mutex also serializes starting and finishing a run.
-        bool arm_requested = false;
-        bool arm_active = false;
-        std::atomic<bool> arm_hold_requested{false};
-        bool arm_holding = false;
-        ArmPositions arm_hold_positions{};
+        std::mutex arm_event_mutex;
+        std::deque<ArmEvent> arm_events;
+        std::atomic<bool> reset_request{false};
+        std::atomic<int> runtime_volume{config.audio_volume};
         RobotModeSnapshot dds_mode;
         RobotModeSnapshot rpc_mode;
         std::mutex robot_mode_mutex;
@@ -1316,8 +1333,6 @@ int main(int argc, char** argv)
         RemoteSnapshot latest;
         std::mutex snapshot_mutex;
         std::atomic<bool> received{false};
-        bool arm_was_pressed = false;
-        std::atomic<bool> keyboard_arm_requested{false};
         const bool gamepad_input = config.input_mode == InputMode::Gamepad;
         // 析构时先结束并回收线程，再销毁线程引用的状态和 DDS publisher。
         WorkerThreads workers;
@@ -1329,7 +1344,7 @@ int main(int argc, char** argv)
                     run_announcement(audio_client, announcement_path,
                                      kAnnouncementApp, "F1+B", g_announcement_stop_requested,
                                      announcement_status, announcement_status_mutex,
-                                     config.audio_volume, monitor_state, monitor_mutex);
+                                     runtime_volume, monitor_state, monitor_mutex);
                     announcement_active.store(false);
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -1429,11 +1444,17 @@ int main(int argc, char** argv)
 
         auto subscriber = std::make_shared<unitree::robot::ChannelSubscriber<LowState>>("rt/lowstate");
 
+        bool announcement_was_pressed = false;
+        bool arm_was_pressed = false;
+        bool reset_was_pressed = false;
+        bool volume_up_was_pressed = false;
+        bool volume_down_was_pressed = false;
         subscriber->InitChannel([&latest, &snapshot_mutex, &received,
-                                 &announcement_active, &arm_requested, &arm_active,
-                                 &arm_hold_requested, &arm_holding, &arm_hold_positions,
-                                 &arm_was_pressed, &get_robot_mode,
-                                 &arm_status, &arm_status_mutex, gamepad_input](const void* data) {
+                                 &announcement_active, &arm_events, &arm_event_mutex,
+                                 &reset_request, &runtime_volume, &announcement_was_pressed,
+                                 &arm_was_pressed, &reset_was_pressed, &volume_up_was_pressed,
+                                 &volume_down_was_pressed, &get_robot_mode,
+                                 gamepad_input](const void* data) {
             // DDS 在接收线程调用此回调。这里只解码并加锁更新快照，避免在
             // 回调线程里刷新终端，也避免主线程与回调同时读写 latest。
             const auto& state = *static_cast<const LowState*>(data);
@@ -1449,9 +1470,13 @@ int main(int argc, char** argv)
 
             if (gamepad_input)
             {
-                // 按下沿触发一次，保持按住不重复执行，松开后再次按可重触发。
-                static bool announcement_was_pressed = false;
-                const bool announcement_pressed = is_f1_b_pressed(decoded.buttons);
+                // Independent inputs use rising edges so one held chord fires once.
+                const bool f1_b = is_f1_b_pressed(decoded.buttons);
+                const bool f1_start = is_f1_start_pressed(decoded.buttons);
+                const bool f1_f2 = is_f1_f2_pressed(decoded.buttons);
+                const uint16_t other_actions = kBMask | kStartMask | kF2Mask | kUpMask | kDownMask;
+                const bool announcement_pressed = f1_b &&
+                    (decoded.buttons & (other_actions & ~kBMask)) == 0;
                 if (is_rising_edge(announcement_pressed, announcement_was_pressed))
                 {
                     if (announcement_active.load())
@@ -1467,185 +1492,285 @@ int main(int argc, char** argv)
                 }
                 announcement_was_pressed = announcement_pressed;
 
-                const bool arm_pressed = is_f1_start_pressed(decoded.buttons);
+                const bool reset_pressed = f1_f2 &&
+                    (decoded.buttons & (other_actions & ~kF2Mask)) == 0;
+                const bool arm_pressed = f1_start &&
+                    (decoded.buttons & (other_actions & ~kStartMask)) == 0;
+                const bool no_f1 = (decoded.buttons & kF1Mask) == 0;
+                const bool volume_up_pressed = no_f1 && is_volume_up_pressed(decoded.buttons) &&
+                    (decoded.buttons & (kBMask | kF2Mask | kDownMask)) == 0;
+                const bool volume_down_pressed = no_f1 && is_volume_down_pressed(decoded.buttons) &&
+                    (decoded.buttons & (kBMask | kF2Mask | kUpMask)) == 0;
+                if (is_rising_edge(volume_up_pressed, volume_up_was_pressed) &&
+                    !volume_down_pressed)
+                {
+                    const int old = runtime_volume.load();
+                    runtime_volume.store(std::min(100, old + 10));
+                }
+                if (is_rising_edge(volume_down_pressed, volume_down_was_pressed) &&
+                    !volume_up_pressed)
+                    runtime_volume.store(std::max(0, runtime_volume.load() - 10));
+                volume_up_was_pressed = volume_up_pressed;
+                volume_down_was_pressed = volume_down_pressed;
+
+                if (is_rising_edge(reset_pressed, reset_was_pressed) &&
+                    is_arm_mode_allowed(mode))
+                    reset_request.store(true);
                 if (is_rising_edge(arm_pressed, arm_was_pressed))
                 {
-                    std::lock_guard<std::mutex> lock(arm_status_mutex);
-                    if (arm_active && !arm_holding)
-                    {
-                        if (!arm_hold_requested.load())
-                        {
-                            arm_hold_positions = decoded.arm_positions;
-                            arm_hold_requested.store(true);
-                        }
-                    }
-                    else if (!is_arm_mode_allowed(mode))
-                    {
-                        arm_status = is_fsm_state_fresh(mode)
-                            ? "blocked: FSM " + std::to_string(mode.fsm_id) +
-                                  " is not 4/500/501/801/802"
-                            : "blocked: FSM unavailable or stale";
-                    }
-                    else
-                    {
-                        if (!arm_holding) arm_hold_requested.store(false);
-                        arm_active = true;
-                        arm_requested = true;
-                    }
+                    std::lock_guard<std::mutex> lock(arm_event_mutex);
+                    arm_events.push_back({decoded});
                 }
+                reset_was_pressed = reset_pressed;
                 arm_was_pressed = arm_pressed;
             }
         });
 
         workers.arm = std::thread([&]() {
             LowCmd command;
-            const std::atomic<bool> allow_release{false};
-            while (g_running.load())
-            {
-                bool start_requested;
+            ArmState state = ArmState::Standby;
+            std::size_t frame = 0;
+            ArmPositions hold_positions = kDefaultArmPose;
+            std::vector<ArmPositions> performance_frames;
+            std::vector<ArmPositions> reset_frames;
+            auto reset_to_default = [&](const ArmPositions& current) {
+                reset_frames = make_reset_frames(current);
+                frame = 0;
+                state = ArmState::Resetting;
+            };
+            auto set_state_text = [&](const std::string& text, const std::string& monitor_text) {
                 {
                     std::lock_guard<std::mutex> lock(arm_status_mutex);
-                    start_requested = arm_requested;
-                    arm_requested = false;
-                    if (arm_holding)
-                    {
-                        arm_holding = false;
-                        arm_hold_requested.store(false);
-                    }
+                    arm_status = text;
                 }
-                if (start_requested)
                 {
-                    bool mode_changed = false;
-                    const auto mode_allowed = [&]() {
-                        mode_changed = mode_changed ||
-                            !is_arm_mode_allowed(get_robot_mode());
-                        return !mode_changed;
-                    };
-                    const auto read_snapshot = [&]() {
-                        std::lock_guard<std::mutex> lock(snapshot_mutex);
-                        return latest;
-                    };
-                    const auto start_snapshot = read_snapshot();
-                    std::string error;
-                    try
+                    std::lock_guard<std::mutex> lock(monitor_mutex);
+                    monitor_state.motion_status = monitor_text;
+                    if (monitor_text == "idle")
                     {
-                        if (!arm_hold_requested.load())
-                        {
-                            run_arm_motion(arm_publisher, command, wave, start_snapshot.arm_positions,
-                                           read_snapshot, mode_allowed, arm_hold_requested,
-                                           arm_status, arm_status_mutex, monitor_state,
-                                           monitor_mutex);
-                        }
-                        if (!release_arm_control(arm_publisher, command, arm_hold_requested,
-                                                 mode_allowed))
-                        {
-                            throw std::runtime_error("arm control release publish failed");
-                        }
+                        monitor_state.motion_started = {};
+                        monitor_state.motion_elapsed = 0.0;
+                        monitor_state.motion_frame = 0;
+                        monitor_state.motion_total_frames = 0;
+                        monitor_state.motion_duration = 0.0;
+                    }
+                    else if (monitor_text == "resetting")
+                    {
+                        monitor_state.motion_started = std::chrono::steady_clock::now();
+                        monitor_state.motion_elapsed = 0.0;
+                        monitor_state.motion_frame = 0;
+                        monitor_state.motion_total_frames = reset_frames.size();
+                        monitor_state.motion_duration = reset_frames.size() * kArmControlDt;
+                    }
+                    monitor_state.waist_control_active = false;
+                    monitor_state.waist_phase = "inactive";
+                }
+            };
+            while (g_running.load())
+            {
+                const auto mode = get_robot_mode();
+                if (!is_arm_mode_allowed(mode))
+                {
+                    const bool changed = state != ArmState::Standby;
+                    state = ArmState::Standby;
+                    frame = 0;
+                    performance_frames.clear();
+                    reset_frames.clear();
+                    if (changed || arm_status != "standby")
+                        set_state_text("standby: mode unavailable or unsupported", "idle");
+                }
 
-                        ArmPositions hold_positions;
-                        bool hold = false;
+                const auto snapshot = [&]() {
+                    std::lock_guard<std::mutex> lock(snapshot_mutex);
+                    return latest;
+                }();
+                const bool snapshot_fresh = snapshot.received_at.time_since_epoch().count() != 0 &&
+                    std::chrono::steady_clock::now() - snapshot.received_at <= kModeStateMaxAge;
+
+                if (reset_request.exchange(false) &&
+                    can_start_arm_reset(state, mode, snapshot, std::chrono::steady_clock::now()))
+                {
+                    reset_to_default(snapshot.arm_positions);
+                    set_state_text("resetting", "resetting");
+                }
+
+                std::deque<ArmEvent> pending;
+                {
+                    std::lock_guard<std::mutex> lock(arm_event_mutex);
+                    pending.swap(arm_events);
+                }
+                for (const auto& event : pending)
+                {
+                    if (!is_arm_mode_allowed(mode)) continue;
+                    if (state == ArmState::Standby)
+                    {
+                        const auto samples = make_wave_sequence(wave, snapshot.arm_positions);
+                        performance_frames.clear();
+                        for (const auto& sample : samples)
                         {
-                            std::lock_guard<std::mutex> lock(arm_status_mutex);
-                            hold = g_running.load() && mode_allowed() && arm_hold_requested.load();
-                            if (hold)
-                            {
-                                hold_positions = arm_hold_positions;
-                                arm_holding = true;
-                                arm_status = "holding position";
-                                std::lock_guard<std::mutex> monitor_lock(monitor_mutex);
-                                monitor_state.motion_status = "holding";
-                            }
+                            if (sample.stage == MotionStage::Return) break;
+                            performance_frames.push_back(sample.positions);
                         }
-                        if (hold)
+                        state = ArmState::Performance;
+                        frame = 0;
                         {
-                            if (!std::all_of(hold_positions.begin(), hold_positions.end(),
-                                             [](float position) { return std::isfinite(position); }))
-                            {
-                                throw std::runtime_error("invalid arm joint position for hold");
-                            }
-                            while (g_running.load() && mode_allowed())
-                            {
-                                bool restart;
-                                {
-                                    std::lock_guard<std::mutex> lock(arm_status_mutex);
-                                    restart = arm_requested;
-                                }
-                                if (restart) break;
-                                write_arm_positions(arm_publisher, command, hold_positions,
-                                                    ArmControlPhase::Hold, &monitor_state,
-                                                    &monitor_mutex);
-                                std::this_thread::sleep_for(kArmControlPeriod);
-                            }
-                            if (g_running.load() && mode_allowed()) continue;
+                            std::lock_guard<std::mutex> lock(monitor_mutex);
+                            monitor_state.motion_started = std::chrono::steady_clock::now();
+                            monitor_state.motion_elapsed = 0.0;
+                            monitor_state.motion_frame = 0;
+                            monitor_state.motion_total_frames = performance_frames.size();
+                            monitor_state.motion_duration = performance_frames.size() * kArmControlDt;
+                            monitor_state.motion_status = "playback";
                         }
-                    }
-                    catch (const std::exception& exception)
-                    {
-                        error = exception.what();
-                        std::lock_guard<std::mutex> monitor_lock(monitor_mutex);
-                        monitor_state.motion_status = "error";
-                    }
-                    try
-                    {
-                        if (!release_arm_control(arm_publisher, command, allow_release, mode_allowed))
-                        {
-                            error += " arm control release publish failed";
-                        }
-                    }
-                    catch (const std::exception& exception)
-                    {
-                        error += std::string(" arm control release failed: ") + exception.what();
-                    }
-                    {
                         std::lock_guard<std::mutex> lock(arm_status_mutex);
-                        if (!error.empty()) arm_status = error;
-                        else if (mode_changed) arm_status = "stopped: FSM changed or unavailable";
-                        else arm_status = "finished, control released";
-                        arm_active = false;
-                        arm_holding = false;
-                        arm_requested = false;
+                        arm_status = "performing";
                     }
+                    else if (state == ArmState::Performance)
                     {
-                        std::lock_guard<std::mutex> lock(monitor_mutex);
-                        monitor_state.waist_control_active = false;
-                        monitor_state.waist_phase = "inactive";
+                        hold_positions = snapshot.arm_positions;
+                        state = ArmState::Stopped;
+                        {
+                            std::lock_guard<std::mutex> lock(monitor_mutex);
+                            monitor_state.motion_elapsed = frame * kArmControlDt;
+                            monitor_state.motion_started = {};
+                            monitor_state.motion_status = "stopped";
+                        }
+                        std::lock_guard<std::mutex> lock(arm_status_mutex);
+                        arm_status = "stopped at frame " + std::to_string(frame);
                     }
-                    if (!error.empty()) std::cerr << "Arm motion: " << error << std::endl;
+                    else if (state == ArmState::Stopped)
+                    {
+                        state = ArmState::Performance;
+                        std::lock_guard<std::mutex> lock(monitor_mutex);
+                        monitor_state.motion_started = std::chrono::steady_clock::now();
+                        monitor_state.motion_elapsed = frame * kArmControlDt;
+                        monitor_state.motion_status = "playback";
+                    }
+                    else if (state == ArmState::Resetting)
+                    {
+                        state = ArmState::ResetStopped;
+                        hold_positions = snapshot.arm_positions;
+                        reset_frames = {hold_positions};
+                        std::lock_guard<std::mutex> monitor_lock(monitor_mutex);
+                        monitor_state.motion_elapsed = frame * kArmControlDt;
+                        monitor_state.motion_started = {};
+                        monitor_state.motion_status = "reset_stopped";
+                    }
+                    else if (state == ArmState::ResetStopped)
+                    {
+                        reset_to_default(hold_positions);
+                        set_state_text("resetting", "resetting");
+                        std::lock_guard<std::mutex> lock(monitor_mutex);
+                        monitor_state.motion_frame = 0;
+                        monitor_state.motion_total_frames = reset_frames.size();
+                        monitor_state.motion_duration = reset_frames.size() * kArmControlDt;
+                    }
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            }
 
-            // Shutdown can arrive between leaving the hold loop and starting a new run.
-            try
-            {
-                const auto mode_allowed = [&]() {
-                    return is_arm_mode_allowed(get_robot_mode());
-                };
-                if (!release_arm_control(arm_publisher, command, allow_release, mode_allowed))
+                if (is_arm_mode_allowed(get_robot_mode()) && snapshot_fresh)
                 {
-                    std::cerr << "Arm control release publish failed" << std::endl;
+                    ArmPositions target = snapshot.arm_positions;
+                    if (state == ArmState::Performance || state == ArmState::Resetting)
+                    {
+                        const bool resetting = state == ArmState::Resetting;
+                        const auto count = resetting ? reset_frames.size() : performance_frames.size();
+                        if (frame >= count)
+                        {
+                            if (resetting)
+                            {
+                                hold_positions = kDefaultArmPose;
+                            }
+                            state = ArmState::Standby;
+                            frame = 0;
+                            performance_frames.clear();
+                            reset_frames.clear();
+                            set_state_text("standby", "idle");
+                            target = hold_positions;
+                        }
+                        else
+                        {
+                            target = resetting ? reset_frames[frame] : performance_frames[frame];
+                            {
+                                std::lock_guard<std::mutex> lock(monitor_mutex);
+                                monitor_state.motion_frame = frame + 1;
+                                monitor_state.motion_status = resetting ? "resetting" : "playback";
+                            }
+                            ++frame;
+                        }
+                    }
+                    else if (state == ArmState::Stopped || state == ArmState::ResetStopped)
+                        target = hold_positions;
+
+                    if (state != ArmState::Standby) try
+                    {
+                        write_arm_positions(arm_publisher, command, target, ArmControlPhase::Motion,
+                                            &monitor_state, &monitor_mutex);
+                    }
+                    catch (const std::exception& error)
+                    {
+                        state = ArmState::Standby;
+                        frame = 0;
+                        performance_frames.clear();
+                        reset_frames.clear();
+                        set_state_text(std::string("standby: ") + error.what(), "error");
+                    }
                 }
-            }
-            catch (const std::exception& exception)
-            {
-                std::cerr << "Arm control release failed: " << exception.what() << std::endl;
-            }
-            {
-                std::lock_guard<std::mutex> lock(monitor_mutex);
-                monitor_state.waist_control_active = false;
-                monitor_state.waist_phase = "inactive";
+                std::this_thread::sleep_for(kArmControlPeriod);
             }
         });
 
         std::cout << "Listening to rt/lowstate on " << config.network_interface
-                  << ". F1+B starts/stops audio with RGB flashing, F1+START starts the arm and waist sequence or holds the current pose. Press Ctrl+C to exit."
+                  << ". F1+B toggles audio, F1+START controls the arm state, F1+F2 resets, START+UP/DOWN adjusts volume. Press Ctrl+C to exit."
                   << std::endl;
         if (config.input_mode == InputMode::Keyboard)
-            std::cout << "Keyboard controls: b=announcement, s=arm motion/hold, q=quit" << std::endl;
+            std::cout << "Keyboard controls: b=announcement, q=quit" << std::endl;
         auto last_monitor_write = std::chrono::steady_clock::time_point::min();
         auto last_monitor_warning = std::chrono::steady_clock::time_point::min();
+        auto last_volume_sync = std::chrono::steady_clock::time_point::min();
+        auto last_volume_warning = std::chrono::steady_clock::time_point::min();
+        int robot_volume = -1;
         while (g_running.load())
         {
+            const auto loop_now = std::chrono::steady_clock::now();
+            if (last_volume_sync == std::chrono::steady_clock::time_point::min() ||
+                loop_now - last_volume_sync >= std::chrono::milliseconds(500))
+            {
+                last_volume_sync = loop_now;
+                uint8_t current_volume = 0;
+                int32_t result = -1;
+                std::string operation = "GetVolume";
+                try
+                {
+                    result = volume_client.GetVolume(current_volume);
+                    if (result == 0)
+                    {
+                        robot_volume = current_volume;
+                        const int target_volume = runtime_volume.load();
+                        if (current_volume != target_volume)
+                        {
+                            operation = "SetVolume";
+                            result = volume_client.SetVolume(static_cast<uint8_t>(target_volume));
+                            if (result == 0) robot_volume = target_volume;
+                        }
+                    }
+                }
+                catch (const std::exception& error)
+                {
+                    if (last_volume_warning == std::chrono::steady_clock::time_point::min() ||
+                        loop_now - last_volume_warning >= std::chrono::seconds(5))
+                    {
+                        std::cerr << operation << " RPC failed: " << error.what() << std::endl;
+                        last_volume_warning = loop_now;
+                    }
+                }
+                if (result != 0 &&
+                    (last_volume_warning == std::chrono::steady_clock::time_point::min() ||
+                     loop_now - last_volume_warning >= std::chrono::seconds(5)))
+                {
+                    std::cerr << operation << " failed, code=" << result << std::endl;
+                    last_volume_warning = loop_now;
+                }
+            }
             if (config.input_mode == InputMode::Keyboard)
             {
                 const char key = read_keyboard_key();
@@ -1659,25 +1784,7 @@ int main(int argc, char** argv)
                         g_announcement_requested.store(true);
                     }
                 }
-                else if (key == 's' || key == 'S') keyboard_arm_requested.store(true);
                 else if (key == 'q' || key == 'Q') g_running.store(false);
-            }
-            if (keyboard_arm_requested.exchange(false))
-            {
-                std::lock_guard<std::mutex> lock(arm_status_mutex);
-                if (arm_active && !arm_holding)
-                {
-                    std::lock_guard<std::mutex> snapshot_lock(snapshot_mutex);
-                    arm_hold_positions = latest.arm_positions;
-                    arm_hold_requested.store(true);
-                }
-                else if (is_arm_mode_allowed(get_robot_mode()))
-                {
-                    if (arm_holding) arm_requested = true;
-                    else arm_hold_requested.store(false);
-                    arm_active = true;
-                    if (!arm_holding) arm_requested = true;
-                }
             }
             // 仪表页由主线程定时绘制，回调收到新消息后会更新 latest 快照。
             RemoteSnapshot snapshot;
@@ -1701,7 +1808,7 @@ int main(int argc, char** argv)
                 current_arm_status = arm_status;
             }
             draw_page(snapshot, received.load(), current_led_status + " | " + current_announcement_status,
-                      current_arm_status);
+                      current_arm_status, runtime_volume.load(), robot_volume);
             const auto now = std::chrono::steady_clock::now();
             if (last_monitor_write == std::chrono::steady_clock::time_point::min() ||
                 now - last_monitor_write >= std::chrono::milliseconds(200))
