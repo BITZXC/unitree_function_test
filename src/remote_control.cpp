@@ -425,6 +425,11 @@ bool is_supported_arm_fsm(uint32_t fsm_id)
            fsm_id == 801 || fsm_id == 802;
 }
 
+bool is_walk_run_fsm(uint32_t fsm_id)
+{
+    return fsm_id == 801 || fsm_id == 802;
+}
+
 // 输入机器型号模式编号，返回其腰部 roll/pitch 轴是否可由轨迹控制。
 bool supports_waist_roll_pitch(uint8_t machine_mode)
 {
@@ -455,6 +460,12 @@ bool is_arm_mode_allowed(const RobotModeSnapshot& mode,
                          std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now())
 {
     return is_fsm_state_fresh(mode, now) && is_supported_arm_fsm(mode.fsm_id);
+}
+
+bool is_walk_run_mode(const RobotModeSnapshot& mode,
+                      std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now())
+{
+    return is_fsm_state_fresh(mode, now) && is_walk_run_fsm(mode.fsm_id);
 }
 
 bool can_start_arm_reset(ArmState state, const RobotModeSnapshot& mode,
@@ -926,6 +937,13 @@ void write_arm_positions(unitree::robot::ChannelPublisher<LowCmd>& publisher,
     }
 }
 
+void write_arm_release(unitree::robot::ChannelPublisher<LowCmd>& publisher, LowCmd& command)
+{
+    command.motor_cmd().at(kArmWeightIndex).q(0.f);
+    if (!publisher.Write(command))
+        throw std::runtime_error("rt/arm_sdk release publish failed");
+}
+
 // 输入 LowState，返回解码后的遥控器、关节状态及接收时刻快照。
 RemoteSnapshot decode_remote(const LowState& state)
 {
@@ -1125,6 +1143,13 @@ int run_self_test()
         std::cerr << "Arm FSM guard test failed" << std::endl;
         return 1;
     }
+    if (is_walk_run_mode(fsm_801, now) != true || is_walk_run_mode(fsm_802, now) != true ||
+        is_walk_run_mode(fsm_4, now) || is_walk_run_mode(fsm_500, now) ||
+        is_walk_run_mode(fsm_501, now) || is_walk_run_mode(stale_fsm, now))
+    {
+        std::cerr << "Walk-run speed mode FSM test failed" << std::endl;
+        return 1;
+    }
     if (!is_arm_mode_allowed(select_robot_mode(no_fsm, fsm_4, now), now) ||
         !is_arm_mode_allowed(select_robot_mode(stale_fsm, fsm_501, now), now) ||
         is_arm_mode_allowed(select_robot_mode(fsm_1, fsm_500, now), now) ||
@@ -1222,6 +1247,12 @@ int run_self_test()
             std::cerr << "Arm motion and hold command test failed" << std::endl;
             return 1;
         }
+    }
+    command.motor_cmd().at(kArmWeightIndex).q(0.f);
+    if (command.motor_cmd().at(kArmWeightIndex).q() != 0.f)
+    {
+        std::cerr << "Arm release weight test failed" << std::endl;
+        return 1;
     }
     ArmPositions first{};
     first[kWaistPitchSlot] = -2.0 * kRadiansPerDegree;
@@ -1330,6 +1361,9 @@ int main(int argc, char** argv)
         unitree::robot::g1::LocoClient loco_client;
         loco_client.Init();
         loco_client.SetTimeout(0.1f);
+        unitree::robot::g1::LocoClient speed_mode_client;
+        speed_mode_client.Init();
+        speed_mode_client.SetTimeout(0.5f);
         RemoteSnapshot latest;
         std::mutex snapshot_mutex;
         std::atomic<bool> received{false};
@@ -1531,6 +1565,7 @@ int main(int argc, char** argv)
             ArmState state = ArmState::Standby;
             std::size_t frame = 0;
             ArmPositions hold_positions = kDefaultArmPose;
+            bool standby_release_sent = false;
             std::vector<ArmPositions> performance_frames;
             std::vector<ArmPositions> reset_frames;
             auto reset_to_default = [&](const ArmPositions& current) {
@@ -1574,6 +1609,7 @@ int main(int argc, char** argv)
                     const bool changed = state != ArmState::Standby;
                     state = ArmState::Standby;
                     frame = 0;
+                    standby_release_sent = false;
                     performance_frames.clear();
                     reset_frames.clear();
                     if (changed || arm_status != "standby")
@@ -1613,6 +1649,7 @@ int main(int argc, char** argv)
                         }
                         state = ArmState::Performance;
                         frame = 0;
+                        standby_release_sent = false;
                         {
                             std::lock_guard<std::mutex> lock(monitor_mutex);
                             monitor_state.motion_started = std::chrono::steady_clock::now();
@@ -1682,6 +1719,7 @@ int main(int argc, char** argv)
                             }
                             state = ArmState::Standby;
                             frame = 0;
+                            standby_release_sent = false;
                             performance_frames.clear();
                             reset_frames.clear();
                             set_state_text("standby", "idle");
@@ -1701,18 +1739,37 @@ int main(int argc, char** argv)
                     else if (state == ArmState::Stopped || state == ArmState::ResetStopped)
                         target = hold_positions;
 
-                    if (state != ArmState::Standby) try
+                    if (state == ArmState::Standby && !standby_release_sent)
                     {
-                        write_arm_positions(arm_publisher, command, target, ArmControlPhase::Motion,
-                                            &monitor_state, &monitor_mutex);
+                        try
+                        {
+                            write_arm_release(arm_publisher, command);
+                            standby_release_sent = true;
+                            std::lock_guard<std::mutex> lock(monitor_mutex);
+                            monitor_state.waist_control_active = false;
+                            monitor_state.waist_phase = "inactive";
+                        }
+                        catch (const std::exception& error)
+                        {
+                            set_state_text(std::string("standby: ") + error.what(), "error");
+                        }
                     }
-                    catch (const std::exception& error)
+                    else if (state != ArmState::Standby)
                     {
-                        state = ArmState::Standby;
-                        frame = 0;
-                        performance_frames.clear();
-                        reset_frames.clear();
-                        set_state_text(std::string("standby: ") + error.what(), "error");
+                        try
+                        {
+                            write_arm_positions(arm_publisher, command, target, ArmControlPhase::Motion,
+                                                &monitor_state, &monitor_mutex);
+                        }
+                        catch (const std::exception& error)
+                        {
+                            state = ArmState::Standby;
+                            frame = 0;
+                            standby_release_sent = false;
+                            performance_frames.clear();
+                            reset_frames.clear();
+                            set_state_text(std::string("standby: ") + error.what(), "error");
+                        }
                     }
                 }
                 std::this_thread::sleep_for(kArmControlPeriod);
@@ -1728,10 +1785,46 @@ int main(int argc, char** argv)
         auto last_monitor_warning = std::chrono::steady_clock::time_point::min();
         auto last_volume_sync = std::chrono::steady_clock::time_point::min();
         auto last_volume_warning = std::chrono::steady_clock::time_point::min();
+        auto last_speed_mode_attempt = std::chrono::steady_clock::time_point::min();
+        auto last_speed_mode_warning = std::chrono::steady_clock::time_point::min();
+        bool speed_mode_one_applied = false;
         int robot_volume = -1;
         while (g_running.load())
         {
             const auto loop_now = std::chrono::steady_clock::now();
+            const auto current_mode = get_robot_mode();
+            if (!is_walk_run_mode(current_mode, loop_now))
+            {
+                speed_mode_one_applied = false;
+            }
+            else if (!speed_mode_one_applied &&
+                     (last_speed_mode_attempt == std::chrono::steady_clock::time_point::min() ||
+                      loop_now - last_speed_mode_attempt >= std::chrono::milliseconds(500)))
+            {
+                last_speed_mode_attempt = loop_now;
+                int32_t result = -1;
+                try
+                {
+                    result = speed_mode_client.SetSpeedMode(1);
+                    if (result == 0) speed_mode_one_applied = true;
+                }
+                catch (const std::exception& error)
+                {
+                    if (last_speed_mode_warning == std::chrono::steady_clock::time_point::min() ||
+                        loop_now - last_speed_mode_warning >= std::chrono::seconds(5))
+                    {
+                        std::cerr << "SetSpeedMode(1) RPC failed: " << error.what() << std::endl;
+                        last_speed_mode_warning = loop_now;
+                    }
+                }
+                if (result != 0 &&
+                    (last_speed_mode_warning == std::chrono::steady_clock::time_point::min() ||
+                     loop_now - last_speed_mode_warning >= std::chrono::seconds(5)))
+                {
+                    std::cerr << "SetSpeedMode(1) failed, code=" << result << std::endl;
+                    last_speed_mode_warning = loop_now;
+                }
+            }
             if (last_volume_sync == std::chrono::steady_clock::time_point::min() ||
                 loop_now - last_volume_sync >= std::chrono::milliseconds(500))
             {
